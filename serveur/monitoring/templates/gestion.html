@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gestion – VPN WireGuard</title>
+  <link rel="stylesheet" href="/static/css/monitor.css?v=20261224b">
+</head>
+<body>
+  <header class="topbar"><div class="topbar-in">
+    <span class="brand">VPN WireGuard</span>
+    <nav class="tabs" aria-label="Pages"><a href="/">Postes</a><a href="/logs">Connexions</a><a href="/gestion" aria-current="page">Gestion</a></nav>
+    <span class="fresh" id="fresh">Chargement…</span>
+  </div></header>
+  <div class="banner" id="banner" role="alert" hidden></div>
+
+  <main>
+    <section class="card" aria-labelledby="access-title">
+      <div class="card-head">
+        <h1 id="access-title">Accès fixes</h1>
+        <form class="push create" id="create">
+          <input class="field search" id="name" placeholder="Nom du nouvel accès" aria-label="Nom du nouvel accès" maxlength="40" required autocomplete="off" spellcheck="false">
+          <button class="btn btn-main" type="submit" id="create-button">Créer</button>
+        </form>
+      </div>
+      <p class="note error" id="access-error" role="alert" hidden></p>
+      <table class="rows">
+        <thead><tr><th>Nom</th><th>Dernière activité</th><th class="opt-s">Adresse VPN</th><th class="opt-s">Créé le</th><th class="opt-s">Créé par</th><th></th></tr></thead>
+        <tbody id="access"><tr><td class="empty" colspan="6">Chargement…</td></tr></tbody>
+      </table>
+      <p class="note">Pour ce qui n’est pas dans le domaine : routeurs, prestataires… Les clés d’un accès fixe ne changent pas chaque mois. Sa configuration n’est affichée qu’une fois, à la création.</p>
+    </section>
+
+    <section class="card" aria-labelledby="key-title">
+      <div class="card-head">
+        <h2 id="key-title">Clé publique du serveur</h2>
+        <span class="muted" id="key-since"></span>
+        <button class="btn btn-danger push" type="button" id="newkey" disabled>Changer la clé…</button>
+      </div>
+      <div class="card-head key-line"><code id="key">…</code><button class="btn" type="button" id="key-copy">Copier</button></div>
+    </section>
+
+    <section class="card" aria-labelledby="sync-title">
+      <div class="card-head">
+        <h2 id="sync-title">Synchronisation avec l’AD</h2>
+        <span class="muted" id="sync-state" role="status"></span>
+        <button class="btn push" type="button" id="sync" disabled>Synchroniser maintenant</button>
+      </div>
+      <p class="note error" id="operation-error" role="alert" hidden></p>
+      <p class="note">Automatique toutes les 10 minutes. Un poste actif dans les OU choisies reçoit un accès. Désactivé, supprimé ou sorti de ces OU, il le perd.</p>
+    </section>
+
+    <section class="card" aria-labelledby="history-title">
+      <div class="card-head"><h2 id="history-title">Suivi</h2><span class="muted">Accès fixes et clé du serveur</span></div>
+      <table>
+        <thead><tr><th>Date</th><th>Opération</th><th>Accès</th><th class="opt-s">Adresse VPN</th><th>Par</th></tr></thead>
+        <tbody id="history"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <dialog class="small" id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <div class="sheet-head"><h2 id="confirm-title"></h2></div>
+      <div class="dialog-body">
+        <div id="confirm-text"></div>
+        <label id="confirm-row">Taper <b id="confirm-expected"></b> pour confirmer <input class="field" id="confirm-word" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <div class="dialog-actions"><button class="btn" type="button" id="confirm-cancel">Annuler</button><button class="btn btn-danger" type="submit" value="ok" id="confirm-ok"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="result" aria-labelledby="result-title">
+    <div class="sheet-head"><h2 id="result-title"></h2></div>
+    <p class="note warning">Cette configuration ne sera plus jamais affichée : le serveur n’a pas gardé la clé privée. La copier ou la scanner avant de fermer.</p>
+    <div class="conf">
+      <div><pre id="conf" tabindex="0"></pre><button class="btn btn-main" type="button" id="conf-copy">Copier la configuration</button></div>
+      <div id="qr"></div>
+    </div>
+    <div class="dialog-actions"><button class="btn" type="button" id="result-close">Configuration enregistrée, fermer</button></div>
+  </dialog>
+
+  <script src="/static/js/commun.js?v=20261224b"></script>
+  <script src="/static/js/gestion.js?v=20261224b"></script>
+</body>
+</html>

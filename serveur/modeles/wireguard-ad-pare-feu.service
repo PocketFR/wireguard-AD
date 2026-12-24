@@ -1,0 +1,15 @@
+[Unit]
+Description=Pare-feu du serveur VPN WireGuard
+Wants=network-pre.target
+Before=network-pre.target
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/wireguard/pare-feu.nft
+ExecReload=/usr/sbin/nft -f /etc/wireguard/pare-feu.nft
+ExecStop=/usr/sbin/nft delete table inet wireguard_ad
+
+[Install]
+WantedBy=multi-user.target

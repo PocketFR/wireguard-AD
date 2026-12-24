@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connexions – VPN WireGuard</title>
+  <link rel="stylesheet" href="/static/css/monitor.css?v=20261224b">
+</head>
+<body>
+  <header class="topbar"><div class="topbar-in">
+    <span class="brand">VPN WireGuard</span>
+    <nav class="tabs" aria-label="Pages"><a href="/">Postes</a><a href="/logs" aria-current="page">Connexions</a><a href="/gestion">Gestion</a></nav>
+    <span class="fresh" id="fresh">Chargement…</span>
+  </div></header>
+  <div class="banner" id="banner" role="alert" hidden></div>
+
+  <main>
+    <section class="card" aria-labelledby="log-title">
+      <div class="card-head">
+        <h1 id="log-title">Connexions</h1>
+        <input class="field search" id="search" type="search" placeholder="Nom ou adresse IP" aria-label="Rechercher un poste" autocomplete="off" spellcheck="false">
+        <div class="period" id="period"></div>
+        <label><input type="checkbox" id="only-open"> En cours seulement</label>
+        <span class="muted push" id="count" role="status"></span>
+      </div>
+      <table class="sticky rows">
+        <thead><tr><th>Poste</th><th>Début</th><th>Fin</th><th>Durée</th><th class="opt-s">Adresse publique</th><th class="opt">Adresse VPN</th></tr></thead>
+        <tbody id="sessions"><tr><td class="empty" colspan="6">Chargement…</td></tr></tbody>
+      </table>
+      <div class="card-head" id="more-row" hidden><button class="btn" type="button" id="more"></button></div>
+      <p class="note">Un poste est « silencieux » après 3 minutes sans échange. La connexion est considérée comme terminée après 15 minutes de silence ; l’heure de fin affichée est celle du dernier contact, à 3 minutes près. Historique conservé 30 jours.</p>
+    </section>
+  </main>
+
+  <script src="/static/js/commun.js?v=20261224b"></script>
+  <script src="/static/js/connexions.js?v=20261224b"></script>
+</body>
+</html>

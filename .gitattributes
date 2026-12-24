@@ -1,0 +1,2 @@
+# Fins de ligne Unix, même après un passage par Windows : install.sh ne marcherait plus sinon
+* text=auto eol=lf

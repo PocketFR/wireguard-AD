@@ -1,0 +1,22 @@
+/var/log/wireguard-ad/kerberos.log /var/log/wireguard-ad/kerberos-error.log {
+	daily
+	rotate 90
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0640 www-data adm
+	sharedscripts
+	postrotate
+		invoke-rc.d nginx rotate >/dev/null 2>&1
+	endscript
+}
+/var/log/wireguard-ad/gestion.log {
+	weekly
+	rotate 12
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0640 root adm
+}

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Postes – VPN WireGuard</title>
+  <link rel="stylesheet" href="/static/css/monitor.css?v=20261224b">
+</head>
+<body>
+  <header class="topbar"><div class="topbar-in">
+    <span class="brand">VPN WireGuard</span>
+    <nav class="tabs" aria-label="Pages"><a href="/" aria-current="page">Postes</a><a href="/logs">Connexions</a><a href="/gestion">Gestion</a></nav>
+    <span class="fresh" id="fresh">Chargement…</span>
+  </div></header>
+  <div class="banner" id="banner" role="alert" hidden></div>
+
+  <main>
+    <div class="tiles" id="tiles" role="group" aria-label="Filtrer les postes"></div>
+
+    <section class="card" aria-labelledby="traffic-title">
+      <div class="card-head">
+        <h2 id="traffic-title">Trafic du VPN</h2>
+        <div class="period" id="traffic-period"></div>
+        <label class="push muted" id="unit-label">Unité
+          <select id="unit"><option value="auto">automatique</option><option>Kbit/s</option><option>Mbit/s</option><option>Gbit/s</option></select>
+        </label>
+        <button class="btn-plain" type="button" id="traffic-toggle" aria-expanded="true" aria-controls="traffic">Masquer</button>
+      </div>
+      <div id="traffic"></div>
+    </section>
+
+    <section class="card" aria-labelledby="hosts-title">
+      <div class="card-head">
+        <h1 id="hosts-title">Postes</h1>
+        <input class="field search" id="search" type="search" placeholder="Nom ou adresse IP" aria-label="Rechercher un poste" autocomplete="off" spellcheck="false">
+        <span class="muted" id="count" role="status"></span>
+        <button class="btn-plain" type="button" id="reset" hidden>Tout afficher</button>
+      </div>
+      <table class="sticky rows">
+        <thead><tr id="hosts-head"></tr></thead>
+        <tbody id="hosts"><tr><td class="empty" colspan="7">Chargement…</td></tr></tbody>
+      </table>
+      <p class="note">Le trafic est compté depuis le dernier démarrage du VPN. Un poste qui reste sur site n’utilise pas le VPN : l’absence de connexion y est normale.</p>
+    </section>
+  </main>
+
+  <dialog id="sheet" aria-labelledby="sheet-title">
+    <div class="sheet-head"><h2 id="sheet-title"></h2><span id="sheet-state"></span><button class="btn push" type="button" id="sheet-close">Fermer</button></div>
+    <dl class="facts" id="sheet-facts"></dl>
+    <section class="sheet-section"><div class="card-head"><h3>Trafic du poste</h3><div class="period" id="sheet-period"></div></div><div id="sheet-chart"></div></section>
+    <section class="sheet-section"><div class="card-head"><h3>Dernières connexions</h3></div>
+      <table><thead><tr><th>Début</th><th>Fin</th><th>Durée</th><th class="opt-s">Adresse publique</th></tr></thead><tbody id="sheet-sessions"></tbody></table></section>
+    <section class="sheet-section"><div class="card-head"><h3>Clés du poste</h3></div>
+      <table><thead><tr><th>Clé</th><th>Adresse VPN</th><th>Configuration récupérée</th><th class="opt-s">Dernière activité</th><th class="num opt-s">Trafic</th></tr></thead><tbody id="sheet-keys"></tbody></table></section>
+  </dialog>
+
+  <script src="/static/js/commun.js?v=20261224b"></script>
+  <script src="/static/js/graphique.js?v=20261224b"></script>
+  <script src="/static/js/postes.js?v=20261224b"></script>
+</body>
+</html>

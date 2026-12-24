@@ -1,0 +1,448 @@
+#!/bin/bash
+#
+# Gestion des clés WireGuard des postes d'un domaine Active Directory.
+#   - la liste des postes vient de l'AD (comptes ordinateur actifs des OU choisies) ;
+#   - chaque poste reçoit une nouvelle clé par mois, le mois précédent reste valable ;
+#   - un poste désactivé, supprimé ou sorti des OU perd son accès à la synchronisation suivante ;
+#   - les accès fixes (routeurs, prestataires...) sont créés à la main, sans rotation de clé.
+# Réglages : /etc/wireguard/vpn.conf. Lancé toutes les 10 minutes par /etc/cron.d/wireguard-ad.
+
+set -euo pipefail
+export LC_ALL=C.UTF-8
+
+WG_DIR="${WG_DIR:-/etc/wireguard}"
+HOST_DIR="${HOST_DIR:-/var/lib/wireguard-web}"
+LOCK_FILE="${LOCK_FILE:-/run/wireguard-ad.lock}"
+LOCK_WAIT="${LOCK_WAIT:-120}"
+WEB_GROUP="${WEB_GROUP:-www-data}"
+
+usage() {
+    cat <<FIN
+Usage : wireguard-ad <commande>
+  sync               Relire l'AD, puis créer, renouveler et supprimer les accès des postes
+  liste              Afficher les accès fixes et les postes, avec leur dernier contact
+  cle-publique       Afficher la clé publique du serveur
+  nouvelle-cle       Changer la clé du serveur (coupe tous les VPN en cours, voir LISEZMOI.md)
+  tout-effacer       Supprimer tous les postes et changer la clé du serveur (confirmation demandée)
+Accès fixes (routeurs, prestataires...), sans rotation de clé :
+  ajouter "NOM"      Créer un accès et afficher sa configuration, une seule fois
+  supprimer "NOM"    Supprimer un accès : coupure immédiate
+  Ajouter --par QUI pour indiquer l'auteur sans que la question soit posée.
+FIN
+    exit 1
+}
+[ $# -gt 0 ] || usage
+
+# Commandes sur les accès fixes ou de lecture : leur sortie est lue par le monitoring ou affichée
+AFFICHAGE=non
+case "$1" in liste|cle-publique|ajouter|supprimer) AFFICHAGE=oui ;; esac
+
+# Horodater chaque exécution quand la sortie n'est pas un terminal (cron -> journal)
+if [ ! -t 1 ] && [ "$AFFICHAGE" = non ]; then
+    echo "===== $(date '+%F %T') début : $* (pid $$) ====="
+    trap 'rc=$?; echo "===== $(date "+%F %T") fin : code $rc (pid $$) ====="' EXIT
+fi
+erreur() { echo "Erreur : $*" >&2; exit 1; }
+
+# --par QUI : auteur de l'opération, pour le suivi. Le monitoring passe « compte (web) ».
+AUTHOR=""
+ARGS=()
+while [ $# -gt 0 ]; do
+    if [ "$1" = --par ]; then AUTHOR=${2:-}; shift; else ARGS+=("$1"); fi
+    shift || true
+done
+[ ${#ARGS[@]} -gt 0 ] || usage
+set -- "${ARGS[@]}"
+# En ligne de commande, tout le monde est root : demander qui crée ou supprime un accès fixe.
+# Fait avant le verrou, pour ne pas bloquer la synchronisation pendant la saisie.
+if [[ $1 =~ ^(ajouter|supprimer)$ ]] && [ -n "${2:-}" ] && [ -z "$AUTHOR" ] && [ -t 0 ]; then
+    read -r -p "Votre nom, pour le suivi : " AUTHOR
+    [ -z "$AUTHOR" ] || AUTHOR="$AUTHOR (terminal)"
+fi
+
+[ -r "$WG_DIR/vpn.conf" ] || erreur "$WG_DIR/vpn.conf est absent (lancer install.sh)"
+# shellcheck disable=SC1091
+. "$WG_DIR/vpn.conf"
+
+CLIENTS_DIR="$WG_DIR/clients"             # clés et configurations : <PC>/<mois>/
+PEERS_DIR="$WG_DIR/peers.d"               # un pair WireGuard par poste et par mois
+FIXED_DIR="$WG_DIR/fixed.d"               # un fichier par accès fixe, sans sa clé privée
+FIXED_LOG="${FIXED_LOG:-/var/log/wireguard-ad/acces-fixes.log}"   # suivi, conservé après suppression
+BASE_CONF="$WG_DIR/wg0-base.conf"         # serveur
+WG_CONF="$WG_DIR/wg0.conf"                # assemblé par ce script, ne pas modifier
+AD_LIST="$WG_DIR/ad-clients.txt"
+LOWERCASE="$WG_DIR/ad-minuscules.txt"       # postes dont le nom comporte des minuscules dans l'AD
+ADDRESSES="$CLIENTS_DIR/ip_assignments.txt"  # <PC>:<mois>:<adresse>
+MONTH=$(date +%Y-%m)
+PREVIOUS=$(date -d "$(date +%Y-%m-15) 1 month ago" +%Y-%m)
+
+umask 077
+cd "$WG_DIR"
+
+# Une seule exécution à la fois (cron et commandes manuelles)
+if [[ ! $1 =~ ^(liste|cle-publique)$ ]]; then
+    exec 9>"$LOCK_FILE"
+    flock -w "$LOCK_WAIT" 9 || erreur "une autre exécution est en cours depuis plus de $LOCK_WAIT s"
+fi
+mkdir -p "$CLIENTS_DIR" "$PEERS_DIR" "$FIXED_DIR"
+touch "$ADDRESSES" "$AD_LIST" "$LOWERCASE"
+
+# Écrire l'entrée standard dans un fichier, seulement si le contenu change
+write_file() {
+    local dest=${1:?} tmp="${1:?}.tmp"
+    cat > "$tmp"
+    if cmp -s "$tmp" "$dest"; then rm -f "${tmp:?}"; else mv -f "$tmp" "$dest"; fi
+}
+
+# Interroger l'AD avec le compte de service, par Kerberos : aucun mot de passe stocké.
+# maxssf=0 : le chiffrement est déjà assuré par TLS (exigé par les contrôleurs de domaine).
+ad_search() {
+    local uris="" dc
+    for dc in $AD_DCS; do uris+="ldaps://$dc "; done
+    KRB5_CLIENT_KTNAME="FILE:$WG_DIR/ad-sync.keytab" KRB5CCNAME="MEMORY:wireguard" \
+    LDAPTLS_CACERT="$WG_DIR/autorite-ad.pem" LDAPTLS_REQCERT=demand \
+        ldapsearch -Q -Y GSSAPI -O maxssf=0 -o nettimeout=10 -o ldif-wrap=no -E pr=500/noprompt \
+        -H "${uris% }" -LLL "$@"
+}
+
+# Noms des postes actifs, tels qu'écrits dans l'AD. À la moindre erreur, le script s'arrête sans rien modifier.
+read_ad() {
+    local var answer
+    for var in $(compgen -v AD_OU_ | sort -V); do
+        answer=$(ad_search -b "${!var}" \
+            '(&(objectCategory=computer)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))' \
+            sAMAccountName) || erreur "lecture de l'AD impossible (${!var}) : rien n'a été modifié"
+        echo "  $(grep -c '^sAMAccountName:' <<< "$answer" || true) poste(s) actif(s) dans ${!var}" >&2
+        sed -nE 's/^sAMAccountName: ([A-Za-z0-9][A-Za-z0-9_-]*)\$$/\1/p' <<< "$answer"
+    done | sort -u
+}
+
+forget_client() {
+    local name=${1:?}
+    rm -rf "${CLIENTS_DIR:?}/${name:?}"
+    find "${PEERS_DIR:?}" -maxdepth 1 -type f -name "${name:?}-20[0-9][0-9]-[0-9][0-9].conf" -delete
+    grep -v "^$name:" "$ADDRESSES" | write_file "$ADDRESSES" || true
+}
+
+# Première adresse libre ; <préfixe>.250.0 et au-delà sont réservées aux accès fixes
+declare -A USED ADDRESS
+load_addresses() {
+    local name month ip
+    USED=(); ADDRESS=()
+    while IFS=: read -r name month ip; do
+        [ -n "$ip" ] || continue
+        USED[$ip]=1; ADDRESS[$name:$month]=$ip
+    done < "$ADDRESSES"
+}
+next_address() {
+    local c d
+    for ((c = 0; c < 250; c++)); do
+        for ((d = c ? 1 : 10; d < 255; d++)); do
+            NEXT="$VPN_PREFIX.$c.$d"
+            [ -n "${USED[$NEXT]:-}" ] || return 0
+        done
+    done
+    erreur "plus d'adresse libre"
+}
+
+# Configuration à installer sur un client : clé privée, adresse, PSK.
+# printf plutôt que cat <<FIN : la clé privée d'un accès fixe ne passe jamais par un fichier temporaire.
+client_conf() {
+    printf '%s\n' \
+        "[Interface]" \
+        "PrivateKey = $1" \
+        "Address = $2/16" \
+        "DNS = ${VPN_DNS// /, }" \
+        "MTU = $VPN_MTU" \
+        "" \
+        "[Peer]" \
+        "PublicKey = $SERVER_KEY" \
+        "PresharedKey = $3" \
+        "Endpoint = $VPN_ENDPOINT:$VPN_PORT" \
+        "AllowedIPs = $VPN_PREFIX.0.0/16, ${VPN_ROUTES// /, }" \
+        "PersistentKeepalive = 25"
+}
+
+# Clés et configuration du mois en cours pour chaque poste de l'AD
+renew() {
+    local name dir file ip SERVER_KEY
+    SERVER_KEY=$(cat server.pub)
+    load_addresses
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        dir="$CLIENTS_DIR/$name/$MONTH"; file="$dir/$name-$MONTH"
+        mkdir -p "$dir"
+        if [ ! -s "$file.key" ] || [ ! -s "$file.pub" ] || [ ! -s "$file.psk" ]; then
+            wg genkey > "$file.key"
+            wg pubkey < "$file.key" > "$file.pub"
+            wg genpsk > "$file.psk"
+        fi
+        ip=${ADDRESS[$name:$MONTH]:-}
+        if [ -z "$ip" ]; then
+            next_address; ip=$NEXT
+            USED[$ip]=1; ADDRESS[$name:$MONTH]=$ip
+            echo "$name:$MONTH:$ip" >> "$ADDRESSES"
+        fi
+        client_conf "$(cat "$file.key")" "$ip" "$(cat "$file.psk")" | write_file "$file.conf"
+        write_file "$PEERS_DIR/$name-$MONTH.conf" <<FIN
+# Client: $name - $MONTH
+[Peer]
+PublicKey = $(cat "$file.pub")
+PresharedKey = $(cat "$file.psk")
+AllowedIPs = $ip/32
+FIN
+    done < "$AD_LIST"
+}
+
+# Ne garder que le mois en cours et le précédent
+drop_old_months() {
+    local path name month
+    for path in "$CLIENTS_DIR"/*/20[0-9][0-9]-[0-9][0-9]; do
+        [ -d "$path" ] || continue
+        month=${path##*/}; name=$(basename "${path%/*}")
+        [ "$month" = "$MONTH" ] || [ "$month" = "$PREVIOUS" ] \
+            || rm -rf "${path:?}" "${PEERS_DIR:?}/${name:?}-${month:?}.conf"
+    done
+    find "${CLIENTS_DIR:?}" -mindepth 1 -maxdepth 1 -type d -empty -delete
+    grep -E ":($MONTH|$PREVIOUS):" "$ADDRESSES" | write_file "$ADDRESSES" || true
+}
+
+# Configuration du mois, un fichier par poste : nginx ne sert que <mois>/<PC du ticket Kerberos>.conf
+publish() {
+    local dir="${HOST_DIR:?}/${MONTH:?}" path name
+    install -d -m 750 -g "$WEB_GROUP" "$HOST_DIR" "$dir"
+    cmp -s server.pub "$HOST_DIR/server.pub" || install -m 640 -g "$WEB_GROUP" server.pub "$HOST_DIR/server.pub"
+    for path in "$CLIENTS_DIR"/*/"$MONTH"/*.conf; do
+        [ -f "$path" ] || continue
+        name=$(basename "$path" "-$MONTH.conf")
+        cmp -s "$path" "$dir/$name.conf" && continue
+        install -m 640 -g "$WEB_GROUP" "$path" "$dir/$name.conf.tmp"
+        mv -f "$dir/$name.conf.tmp" "$dir/$name.conf"
+    done
+    # Le ticket Kerberos porte le nom écrit dans l'AD, parfois en minuscules : lien vers le vrai fichier
+    while IFS= read -r name; do
+        [ -z "$name" ] || ln -sfn "${name^^}.conf" "$dir/$name.conf"
+    done < "$LOWERCASE"
+    for path in "$dir"/*.conf; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        name=$(basename "$path" .conf)
+        [ -d "$CLIENTS_DIR/${name^^}/$MONTH" ] || rm -f "${path:?}"
+        [ "$name" = "${name^^}" ] || grep -qxF -- "$name" "$LOWERCASE" || rm -f "${path:?}"
+    done
+    # Configurations des autres mois, puis leurs dossiers vides
+    find "${HOST_DIR:?}" -mindepth 2 ! -type d -name '*.conf' ! -path "$dir/*" -delete
+    find "${HOST_DIR:?}" -mindepth 1 -type d -empty ! -path "$dir" -delete
+}
+
+# Assembler wg0.conf et l'appliquer sans couper les VPN en cours
+apply() {
+    local path
+    {
+        cat "$BASE_CONF"
+        for path in "$FIXED_DIR"/*.conf "$PEERS_DIR"/*.conf; do
+            [ ! -f "$path" ] || { echo; cat "$path"; }
+        done
+    } | write_file "$WG_CONF"
+    if systemctl is-active --quiet wg-quick@wg0; then
+        wg syncconf wg0 <(wg-quick strip "$WG_CONF")
+    else
+        systemctl enable --quiet wg-quick@wg0
+        systemctl start wg-quick@wg0
+    fi
+    publish
+}
+
+sync_ad() {
+    local names fresh name removed=0
+    echo "Lecture de l'AD..."
+    names=$(read_ad)
+    [ -n "$names" ] || erreur "aucun poste actif trouvé dans l'AD : rien n'a été modifié"
+    fresh=$(tr '[:lower:]' '[:upper:]' <<< "$names" | sort -u)
+    grep '[a-z]' <<< "$names" | write_file "$LOWERCASE" || true
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        echo "  $name n'est plus actif dans l'AD : accès supprimé"
+        forget_client "$name"
+        removed=$((removed + 1))
+    done < <(comm -23 "$AD_LIST" - <<< "$fresh")
+    write_file "$AD_LIST" <<< "$fresh"
+    renew
+    drop_old_months
+    apply
+    echo "$(wc -l < "$AD_LIST") poste(s) actif(s), $removed supprimé(s)"
+}
+
+new_server_key() {
+    wg genkey > server.key.tmp
+    wg pubkey < server.key.tmp > server.pub.tmp
+    chmod 644 server.pub.tmp
+    sed -i "s|^PrivateKey = .*|PrivateKey = $(cat server.key.tmp)|" "$BASE_CONF"
+    mv -f server.key.tmp server.key
+    mv -f server.pub.tmp server.pub
+    log_fixed "nouvelle clé du serveur" - - "${AUTHOR:-non précisé (terminal)}"
+}
+
+#------------------------------------------------------------------ accès fixes
+# Suivi des accès fixes et de la clé du serveur : date, action, nom, adresse, auteur
+log_fixed() { printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$@" >> "$FIXED_LOG"; }
+
+# Fichier d'un accès fixe d'après son nom, sans tenir compte des majuscules
+fixed_file() {
+    local path name
+    for path in "$FIXED_DIR"/*.conf; do
+        [ -f "$path" ] || continue
+        name=$(basename "$path" .conf)
+        [ "${name,,}" != "${1,,}" ] || { echo "$path"; return 0; }
+    done
+    return 1
+}
+# Valeur d'un commentaire (« Créé par ») ou d'un réglage (« AllowedIPs ») d'un accès fixe
+fixed_value() { sed -nE "/^(# )?$2 ?[:=] ?/{s///p;q}" "$1"; }
+
+check_author() {
+    local pattern="^[[:alnum:]][[:alnum:] ._@()'’-]{0,79}\$"
+    [ -n "$AUTHOR" ] || erreur "indiquer qui fait l'opération : --par QUI"
+    [[ $AUTHOR =~ $pattern ]] || erreur "nom de l'auteur non valide"
+}
+
+# Première adresse libre en <préfixe>.250.x, plage que next_address n'attribue jamais aux postes
+next_fixed_address() {
+    local used i
+    used=$(cat "$BASE_CONF" "$FIXED_DIR"/*.conf 2>/dev/null | sed -nE 's/^AllowedIPs *= *([0-9.]+).*/\1/p' || true)
+    for i in {1..254}; do
+        NEXT="$VPN_PREFIX.250.$i"
+        grep -qxF -- "$NEXT" <<< "$used" || return 0
+    done
+    erreur "plus d'adresse libre en $VPN_PREFIX.250.x"
+}
+
+# Afficher le QR code d'une configuration, qui doit tenir en entier dans la fenêtre
+show_qr() {
+    local width height cols lines answer
+    command -v qrencode > /dev/null || { echo "QR code indisponible : installer le paquet qrencode."; return 0; }
+    width=$(printf '%s' "$1" | qrencode -t UTF8 -m 2 -o - | wc -L)
+    height=$((width / 2 + 2))
+    while true; do
+        read -r lines cols < <(stty size 2>/dev/null || echo "999 999")
+        [ "$cols" -lt "$width" ] || [ "$lines" -lt "$height" ] || break
+        echo "Fenêtre trop petite pour le QR code : $cols x $lines, il faut $width x $height."
+        read -r -p "L'agrandir (ou réduire la police), puis Entrée. « s » pour s'en passer : " answer
+        [ "$answer" != s ] || return 0
+    done
+    printf '%s' "$1" | qrencode -t ANSIUTF8 -m 2 -o -
+}
+
+# Créer un accès fixe et afficher sa configuration, une seule fois.
+# La clé privée reste en mémoire : ni fichier, ni journal, ni argument de commande.
+# Hors terminal (monitoring), la sortie ne contient que la configuration.
+add_fixed() {
+    local name=$1 path private public psk conf SERVER_KEY
+    local pattern="^[[:alnum:]][[:alnum:] ._'’-]{0,39}\$"
+    # Sans les espaces du début et de la fin
+    name=${name#"${name%%[! ]*}"}; name=${name%"${name##*[! ]}"}
+    [[ $name =~ $pattern ]] || erreur "nom non valide : 40 caractères au plus, lettres, chiffres, espaces et . _ - ' seulement"
+    check_author
+    ! grep -qixF -- "$name" "$AD_LIST" || erreur "« $name » est un poste du domaine, déjà géré par la synchronisation"
+    ! path=$(fixed_file "$name") || erreur "l'accès « $(basename "$path" .conf) » existe déjà"
+    next_fixed_address
+    SERVER_KEY=$(cat server.pub)
+    private=$(wg genkey)
+    public=$(printf '%s\n' "$private" | wg pubkey)
+    psk=$(wg genpsk)
+    path="$FIXED_DIR/$name.conf"
+    write_file "$path" <<FIN
+# Accès fixe: $name
+# Créé par: $AUTHOR
+# Créé le: $(date '+%F %H:%M')
+[Peer]
+PublicKey = $public
+PresharedKey = $psk
+AllowedIPs = $NEXT/32
+FIN
+    # Vérifier que WireGuard connaît bien le nouvel accès avant de l'annoncer
+    if ! apply >&2 || ! grep -qxF -- "$public" <<< "$(wg show wg0 peers)"; then
+        rm -f "${path:?}"
+        apply >&2 || true
+        erreur "WireGuard n'a pas pris le nouvel accès en compte, création annulée"
+    fi
+    log_fixed création "$name" "$NEXT" "$AUTHOR"
+    flock -u 9
+    conf=$(client_conf "$private" "$NEXT" "$psk")
+    [ -t 1 ] || { printf '%s\n' "$conf"; return 0; }
+    echo "Accès « $name » créé et actif, adresse $NEXT."
+    echo "Cette configuration ne sera plus jamais affichée : la clé privée n'est pas conservée."
+    printf '\n%s\n\n' "$conf"
+    show_qr "$conf"
+}
+
+remove_fixed() {
+    local path name ip
+    if ! path=$(fixed_file "$1"); then
+        ! grep -qixF -- "$1" "$AD_LIST" \
+            || erreur "« $1 » est un poste du domaine : désactiver son compte dans l'AD, le VPN est coupé en 10 minutes environ"
+        erreur "aucun accès fixe nommé « $1 »"
+    fi
+    check_author
+    name=$(basename "$path" .conf); ip=$(fixed_value "$path" AllowedIPs)
+    rm -f "${path:?}"
+    apply >&2
+    log_fixed suppression "$name" "${ip%/32}" "$AUTHOR"
+    echo "Accès « $name » supprimé et coupé."
+}
+
+list_access() {
+    local path name month ip key last now LAST
+    declare -A seen
+    now=$(date +%s)
+    while read -r key last; do seen[$key]=$last; done < <(wg show wg0 latest-handshakes 2>/dev/null || true)
+    last_contact() {
+        LAST=${seen[$1]:-0}
+        if [ "$LAST" -eq 0 ]; then LAST=-
+        elif [ $((now - LAST)) -lt 180 ]; then LAST='en ligne'
+        else LAST=$(date -d "@$LAST" '+%d/%m/%Y %H:%M'); fi
+    }
+    # Colonnes complétées à la main : printf compte double les lettres accentuées
+    echo 'ACCÈS FIXE                               ADRESSE         CRÉÉ LE           DERNIER CONTACT  PAR'
+    for path in "$FIXED_DIR"/*.conf; do
+        [ -f "$path" ] || continue
+        name=$(basename "$path" .conf); ip=$(fixed_value "$path" AllowedIPs)
+        last_contact "$(fixed_value "$path" PublicKey)"
+        printf '%s%*s %-15s %-17s %-16s %s\n' "$name" $((40 - ${#name})) '' "${ip%/32}" \
+            "$(fixed_value "$path" 'Créé le')" "$LAST" "$(fixed_value "$path" 'Créé par')"
+    done
+    printf '\n%-16s %-8s %-15s %s\n' POSTE MOIS ADRESSE 'DERNIER CONTACT (depuis le démarrage du VPN)'
+    sort "$ADDRESSES" | while IFS=: read -r name month ip; do
+        key=$(cat "$CLIENTS_DIR/$name/$month/$name-$month.pub" 2>/dev/null) || continue
+        last_contact "$key"
+        printf '%-16s %-8s %-15s %s\n' "$name" "$month" "$ip" "$LAST"
+    done
+}
+
+case "$1" in
+    sync)
+        sync_ad ;;
+    liste)
+        list_access ;;
+    cle-publique)
+        cat server.pub ;;
+    ajouter|supprimer)
+        [ $# -ge 2 ] && [ -n "$2" ] || usage
+        [ $# -eq 2 ] || erreur "mettre le nom entre guillemets s'il contient des espaces"
+        if [ "$1" = ajouter ]; then add_fixed "$2"; else remove_fixed "$2"; fi ;;
+    nouvelle-cle)
+        new_server_key
+        sync_ad
+        echo "Nouvelle clé publique : $(cat server.pub)"
+        echo "À reporter à la main dans la configuration des accès fixes." ;;
+    tout-effacer)
+        echo "Les accès fixes sont conservés, mais la nouvelle clé publique sera à reporter dans leur configuration."
+        read -r -p "Supprimer TOUS les postes et changer la clé du serveur ? [oui/NON] : " answer
+        [ "$answer" = oui ] || { echo "Annulé."; exit 0; }
+        while IFS= read -r name; do [ -z "$name" ] || forget_client "$name"; done < "$AD_LIST"
+        : | write_file "$AD_LIST"
+        new_server_key
+        apply
+        echo "Terminé. La prochaine synchronisation recréera les accès des postes actifs dans l'AD." ;;
+    *)
+        usage ;;
+esac
