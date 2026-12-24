@@ -132,7 +132,15 @@ etape_paquets() {
         apt-get update -q
         DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${manquants[@]}"
     fi
-    modinfo wireguard > /dev/null 2>&1 || [ -d /sys/module/wireguard ] || stop "le noyau ne propose pas WireGuard"
+    # Essai réel : dans un conteneur, modinfo échoue même si l'hôte fournit WireGuard
+    local essai="wgt$$" erreur
+    if erreur=$(ip link add "$essai" type wireguard 2>&1); then
+        ip link del "$essai"
+    elif systemd-detect-virt --container --quiet; then
+        stop "interface WireGuard impossible à créer ($erreur). Conteneur : lancer « modprobe wireguard » sur l'hôte et vérifier les droits réseau du conteneur"
+    else
+        stop "interface WireGuard impossible à créer ($erreur). Si le noyau vient d'être mis à jour, redémarrer le serveur"
+    fi
     ok "Paquets en place"
     if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then ok "Horloge synchronisée"
     else attention "Horloge non synchronisée : Kerberos refuse un écart de plus de 5 minutes avec les contrôleurs de domaine (paquet systemd-timesyncd ou chrony)"; fi
