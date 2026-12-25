@@ -40,7 +40,8 @@ if (-not $msi) {
 } elseif ($installee -and $installee -ge (Get-VersionMsi $msi)) {
 	Write-Host "WireGuard $installee est à jour."
 } else {
-	$copie = "$env:SystemRoot\Temp\$($msi.Name)"
+	# Pas dans Windows\Temp : un utilisateur pourrait y créer ce fichier d'avance, et le modifier avant son exécution par le compte Système
+	$copie = "$Dossier\$($msi.Name)"
 	# L'agent ne doit pas toucher au tunnel pendant l'installation. Le MSI relance lui-même un VPN en cours.
 	$verrou = New-Object System.Threading.Mutex($false, 'Global\WireGuardAD')
 	try { $obtenu = $verrou.WaitOne(60000) } catch [System.Threading.AbandonedMutexException] { $obtenu = $true }
