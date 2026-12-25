@@ -8,15 +8,14 @@ const DAY = 864e5;
 function buildHosts(peers, sessions) {
   const current = peers.map(p => p.month).filter(isMonth).sort().pop() || null;
   const lastSession = new Map();
-  // Les accès fixes sont reconnus par leur adresse : leur nom diffère entre wg et l'historique
-  for (const s of sessions) for (const id of [s.client_name, s.ip]) if (!lastSession.has(id)) lastSession.set(id, s);
+  for (const s of sessions) if (!lastSession.has(s.client_name)) lastSession.set(s.client_name, s);
   const byName = new Map();
   for (const peer of peers) byName.set(peer.client_name, [...(byName.get(peer.client_name) || []), peer]);
 
   return [...byName].map(([name, keys]) => {
     keys.sort((a, b) => b.month.localeCompare(a.month));
     const active = keys.reduce((best, k) => k.last_handshake > best.last_handshake ? k : best, keys[0]);
-    const currentKey = keys.find(k => k.month === current), session = lastSession.get(isMonth(keys[0].month) ? name : keys[0].client_ip);
+    const currentKey = keys.find(k => k.month === current), session = lastSession.get(label(keys[0]));
     const config = currentKey?.deployment?.deployed;
     // wg oublie les contacts antérieurs à son démarrage : compléter avec l'historique
     const seen = active.last_handshake ? new Date(active.last_handshake * 1000) : session ? session.end || session.start : null;
@@ -185,7 +184,7 @@ function renderSheet() {
     fact('Dernière activité', seenText(x)), fact('Adresse publique', x.endpoint || '—'),
     fact('Clé utilisée', x.fixed ? 'permanente' : x.key ? monthName(x.key) : '—'),
     fact('Trafic depuis le démarrage du VPN', `${bytes(x.tx)} vers le poste, ${bytes(x.rx)} depuis le poste`));
-  const recent = sessions.filter(s => s.client_name === x.name || (x.fixed && s.ip === x.ip)).slice(0, 8);
+  const recent = sessions.filter(s => s.client_name === x.label).slice(0, 8);
   $('sheet-sessions').replaceChildren(...(recent.length ? recent.map(s => h('tr', {}, ...sessionCells(s))) : [h('tr', {}, h('td', { class: 'empty', colspan: 4 }, 'Aucune connexion en 30 jours.'))]));
   $('sheet-keys').replaceChildren(...x.keys.map(k => h('tr', {},
     h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente'), h('td', { class: 'mono' }, k.client_ip),
@@ -194,7 +193,7 @@ function renderSheet() {
 }
 function sessionCells(s) {
   const quiet = quietSince(s, peers);
-  return [h('td', { class: 'mono' }, s.start ? dateTime(s.start) : 'plus de 30 jours'), h('td', { class: 'mono' }, s.end ? dateTime(s.end) : isOpen(s) ? openState(quiet) : 'inconnue'),
+  return [h('td', { class: 'mono' }, s.start ? dateTime(s.start) : 'plus de 30 jours'), h('td', { class: 'mono' }, s.end ? h('span', {}, dateTime(s.end), cutMark(s)) : isOpen(s) ? openState(quiet) : 'inconnue'),
     h('td', { class: 'mono' }, s.start && (s.end || isOpen(s)) ? sessionDuration(s, quiet) : '—'), h('td', { class: 'mono opt-s' }, s.endpoint || '—')];
 }
 sheet.addEventListener('close', () => { const name = opened; opened = null; sheetChart = null; saveView(); document.querySelector(`main [data-id="${CSS.escape('poste-' + name)}"]`)?.focus({ preventScroll: true }); });

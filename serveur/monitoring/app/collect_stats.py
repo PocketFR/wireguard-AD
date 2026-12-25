@@ -4,6 +4,8 @@ Collecteur de statistiques WireGuard
 Lance périodiquement pour enregistrer les stats dans la base de données
 """
 
+import glob
+import os
 import subprocess
 import sqlite3
 from datetime import datetime, timedelta
@@ -12,7 +14,7 @@ import sys
 WG_INTERFACE = "wg0"
 DB_PATH = "/opt/wireguard-monitor/data/stats.db"
 CLIENTS_MAPPING = "/etc/wireguard/clients/ip_assignments.txt"
-# Garder les stats pendant 30 jours
+# Garder le trafic et les connexions pendant 30 jours, même après la suppression d'un poste
 RETENTION_DAYS = 30
 PEERS_DIR = "/etc/wireguard/peers.d"
 # Accès fixes, hors rotation mensuelle : un fichier par accès
@@ -129,6 +131,20 @@ def load_clients_mapping():
                         }
     except FileNotFoundError:
         print(f"Avertissement: fichier {CLIENTS_MAPPING} non trouvé")
+
+    # Accès fixes : enregistrer leur nom, car leur adresse peut resservir après une suppression
+    for path in glob.glob(os.path.join(FIXED_DIR, "*.conf")):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    field, _, value = line.partition('=')
+                    if field.strip() == 'AllowedIPs':
+                        mapping[value.strip().split('/')[0]] = {
+                            'name': os.path.basename(path)[:-5],
+                            'month': 'N/A'
+                        }
+        except FileNotFoundError:
+            continue  # supprimé entre-temps
     return mapping
 
 def record_traffic(cursor, timestamp, peers):
@@ -255,8 +271,7 @@ def cleanup_old_stats():
         deleted = cursor.rowcount
         cursor.execute('''
             DELETE FROM client_traffic
-            WHERE public_key IN (SELECT public_key FROM peer_counters)
-              AND timestamp < datetime('now', '-' || ? || ' days')
+            WHERE timestamp < datetime('now', '-' || ? || ' days')
         ''', (RETENTION_DAYS,))
 
         conn.commit()
@@ -304,6 +319,10 @@ def track_connections(current_peers):
         # Analyser l'état actuel de chaque peer
         for peer in current_peers:
             client_name = peer['client_name']
+            if peer['month'] == 'N/A':
+                # Lignes d'un accès fixe enregistrées avant que son nom soit connu
+                cursor.execute('UPDATE connection_logs SET client_name = ? WHERE client_name = ? AND public_key = ?',
+                               (client_name, f"Unknown-{peer['client_ip']}", peer['public_key']))
             is_online = peer['is_online']
             endpoint = peer['endpoint']
             month = peer.get('month', 'N/A')
@@ -367,28 +386,21 @@ def track_connections(current_peers):
     except Exception as e:
         print(f"Erreur lors du tracking des connexions: {e}", file=sys.stderr)
 
-def cleanup_removed_peers():
+def close_removed_peers(current_peers):
     """
-    Nettoyer les données des peers dont la configuration a été supprimée.
+    Clore la connexion en cours des clés supprimées, puis oublier leur état.
 
-    Important : On vérifie la présence dans /etc/wireguard/peers.d/ et fixed.d/ (accès fixes),
-    ainsi que dans wg0-base.conf, pas dans 'wg show', car les peers ont une durée de vie de 2 mois
-    (mois actuel + mois précédent) pour permettre aux postes de migrer progressivement vers leur nouvelle configuration.
+    L'historique et le trafic restent jusqu'à la fin de la rétention : c'est après la révocation
+    d'un poste volé qu'on a besoin de savoir quand et d'où il s'est connecté.
+    La liste des clés valables vient des fichiers de configuration, pas seulement de 'wg show'.
     """
-    import os
-    import glob
-
     try:
-        # Lire toutes les clés publiques depuis les fichiers de configuration
-        config_pubkeys = set()
-        peers_dir = PEERS_DIR
-
-        if not os.path.exists(peers_dir):
-            print(f"Avertissement : {peers_dir} n'existe pas")
+        if not os.path.exists(PEERS_DIR):
+            print(f"Avertissement : {PEERS_DIR} n'existe pas")
             return
 
-        # Parcourir tous les fichiers .conf dans peers.d et fixed.d
-        conf_files = glob.glob(os.path.join(peers_dir, "*.conf")) + glob.glob(os.path.join(FIXED_DIR, "*.conf"))
+        config_pubkeys = set()
+        conf_files = glob.glob(os.path.join(PEERS_DIR, "*.conf")) + glob.glob(os.path.join(FIXED_DIR, "*.conf"))
         for conf_file in conf_files + [BASE_CONF]:
             try:
                 with open(conf_file, 'r') as f:
@@ -396,10 +408,9 @@ def cleanup_removed_peers():
                         line = line.strip()
                         if line.startswith('PublicKey'):
                             # Format : PublicKey = xxxxx
-                            pubkey = line.split('=', 1)[1].strip()
-                            config_pubkeys.add(pubkey)
+                            config_pubkeys.add(line.split('=', 1)[1].strip())
             except Exception as e:
-                # Ne rien supprimer sur la base d'une liste incomplète
+                # Ne rien conclure d'une liste incomplète
                 print(f"Erreur lecture {conf_file}: {e}", file=sys.stderr)
                 return
 
@@ -407,53 +418,46 @@ def cleanup_removed_peers():
             print("Aucune clé publique trouvée dans les configurations")
             return
 
-        print(f"Trouvé {len(config_pubkeys)} clés publiques dans la configuration")
+        # Fichier supprimé mais clé encore active dans WireGuard : la coupure sera vue au prochain relevé
+        kept = config_pubkeys | {peer['public_key'] for peer in current_peers}
 
         conn = sqlite3.connect(DB_PATH, timeout=DB_TIMEOUT)
         cursor = conn.cursor()
+        timestamp = datetime.now()
+        previous_month = (timestamp.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')
 
-        # Trouver les clés publiques en DB mais plus dans les configs.
-        # connection_states contient chaque pair déjà vu
-        cursor.execute('''
-            SELECT public_key FROM connection_states
-            WHERE public_key NOT IN ({})
-        '''.format(','.join('?' * len(config_pubkeys))), tuple(config_pubkeys))
+        cursor.execute('SELECT public_key, client_name, month, is_online, last_endpoint FROM connection_states')
+        for public_key, client_name, month, is_online, endpoint in cursor.fetchall():
+            if public_key in kept:
+                continue
+            if is_online:
+                cursor.execute('''
+                    SELECT client_name, client_ip FROM connection_logs
+                    WHERE public_key = ? ORDER BY id DESC LIMIT 1
+                ''', (public_key,))
+                last = cursor.fetchone()
+                if last:
+                    # Clé d'un mois passé : retirée par la rotation. Sinon, l'accès a été supprimé
+                    expired = month[:2] == '20' and month < previous_month
+                    cursor.execute('''
+                        INSERT INTO connection_logs (timestamp, client_name, client_ip,
+                                                    public_key, endpoint, event_type, month)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ''', (timestamp, last[0], last[1], public_key, endpoint,
+                          'EXPIRED' if expired else 'REVOKED', month))
+                    print(f"[{timestamp}] {'Clé expirée' if expired else 'Accès révoqué'}: {last[0]} ({month}), connecté depuis {endpoint}")
+            cursor.execute('DELETE FROM connection_states WHERE public_key = ?', (public_key,))
 
-        removed_pubkeys = [row[0] for row in cursor.fetchall()]
-
-        if removed_pubkeys:
-            print(f"Nettoyage de {len(removed_pubkeys)} peer(s) dont la config a été supprimée...")
-
-            # Supprimer le trafic
-            cursor.execute('''
-                DELETE FROM client_traffic WHERE public_key IN ({})
-            '''.format(','.join('?' * len(removed_pubkeys))), tuple(removed_pubkeys))
-            stats_deleted = cursor.rowcount
-
-            # Supprimer les logs de connexion
-            cursor.execute('''
-                DELETE FROM connection_logs WHERE public_key IN ({})
-            '''.format(','.join('?' * len(removed_pubkeys))), tuple(removed_pubkeys))
-            logs_deleted = cursor.rowcount
-
-            # Supprimer les états de connexion
-            cursor.execute('''
-                DELETE FROM connection_states WHERE public_key IN ({})
-            '''.format(','.join('?' * len(removed_pubkeys))), tuple(removed_pubkeys))
-            states_deleted = cursor.rowcount
-
-            conn.commit()
-            print(f"Nettoyage terminé : {stats_deleted} lignes de trafic, {logs_deleted} logs, {states_deleted} états supprimés")
-
+        conn.commit()
         conn.close()
 
     except Exception as e:
-        print(f"Erreur lors du nettoyage des peers supprimés: {e}", file=sys.stderr)
+        print(f"Erreur lors du suivi des clés supprimées: {e}", file=sys.stderr)
 
 if __name__ == '__main__':
     init_db()
     peers_data = collect_stats()
     track_connections(peers_data)
-    cleanup_removed_peers()
+    close_removed_peers(peers_data)
     cleanup_old_stats()
     cleanup_old_connection_logs()

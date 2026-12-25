@@ -33,7 +33,7 @@ function render() {
     const clock = d => sameDay(d, at) ? hm(d) : dateTime(d), quiet = quietSince(s, peers);
     rows.push(h('tr', {}, h('td', {}, h('button', { type: 'button', class: 'name', title: 'N’afficher que ce poste', onclick: () => { $('search').value = s.label; changed(); } }, s.label)),
       h('td', { class: 'mono', title: fullDate(s.start) }, s.start ? clock(s.start) : 'plus de 30 jours'),
-      h('td', { class: 'mono', title: fullDate(s.end) }, s.end ? clock(s.end) : isOpen(s) ? openState(quiet) : 'inconnue'),
+      h('td', { class: 'mono', title: fullDate(s.end) }, s.end ? h('span', {}, clock(s.end), cutMark(s)) : isOpen(s) ? openState(quiet) : 'inconnue'),
       h('td', { class: 'mono' }, s.start && (s.end || isOpen(s)) ? sessionDuration(s, quiet, now) : '—'),
       h('td', { class: 'mono opt-s' }, s.endpoint || '—'), h('td', { class: 'mono opt' }, s.ip)));
   }

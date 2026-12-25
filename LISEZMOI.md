@@ -201,6 +201,8 @@ Le certificat web a une durée limitée, souvent deux ans. **S'il expire, les po
 
 La page de monitoring est à l'adresse choisie à l'installation. S'y connecter avec un compte membre du groupe indiqué.
 
+**Après un vol**, l'onglet **Connexions** garde l'historique du poste même une fois son accès supprimé : dates, durées et adresses publiques d'origine. Une connexion en cours au moment de la coupure porte la mention « Révoqué ». L'historique est conservé 30 jours : relever ce qui est utile avant.
+
 **Changer la clé du serveur** coupe tous les VPN en cours. À réserver à une compromission du serveur. La reprise dépend de l'adresse publique de la clé, facultative à l'installation :
 
 - **adresse configurée** : les postes éloignés relisent la nouvelle clé et reprennent seuls, en moins de 10 minutes environ ;

@@ -651,11 +651,9 @@ def get_connection_logs():
     rows = cursor.fetchall()
     conn.close()
 
-    fixed_names = load_fixed_peer_names()
     logs = []
     for row in rows:
         logs.append({
-            'display_name': fixed_names.get(row[2]),
             'timestamp': row[0],
             'client_name': row[1],
             'client_ip': row[2],

@@ -103,6 +103,12 @@ function repeat(task, delay) {
   return run();
 }
 
+// Connexions terminées par le serveur, et non par le poste
+const CUTS = {
+  REVOKED: { text: 'Révoqué', title: 'Accès supprimé pendant la connexion : poste désactivé dans l’AD, ou accès fixe supprimé.' },
+  EXPIRED: { text: 'Clé expirée', title: 'Le poste utilisait encore une ancienne clé mensuelle, retirée du serveur.' }
+};
+const cutMark = session => session.cut && [' ', h('span', { class: 'tag warn', title: session.cut.title }, session.cut.text)];
 // Regrouper les événements (du plus récent au plus ancien) en sessions, la plus récente d'abord
 function buildSessions(events) {
   const open = new Map(), sessions = [];
@@ -115,10 +121,10 @@ function buildSessions(events) {
       open.set(key, session);
       sessions.push(session);
     } else if (open.has(key)) {
-      open.get(key).end = at;
+      Object.assign(open.get(key), { end: at, cut: CUTS[event.event_type] });
       open.delete(key);
     } else {
-      sessions.push({ client_name: event.client_name, label: label(event), ip: event.client_ip, month: event.month, endpoint: event.endpoint, start: null, end: at, lost: false });
+      sessions.push({ client_name: event.client_name, label: label(event), ip: event.client_ip, month: event.month, endpoint: event.endpoint, start: null, end: at, cut: CUTS[event.event_type], lost: false });
     }
   }
   return sessions.sort((a, b) => (b.start || b.end) - (a.start || a.end));
