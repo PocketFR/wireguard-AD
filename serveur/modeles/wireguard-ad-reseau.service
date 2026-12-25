@@ -1,0 +1,15 @@
+[Unit]
+Description=Règles du trafic VPN WireGuard (réseaux autorisés, NAT)
+Wants=network-pre.target
+Before=network-pre.target
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/wireguard/reseau.nft
+ExecReload=/usr/sbin/nft -f /etc/wireguard/reseau.nft
+ExecStop=/usr/sbin/nft delete table inet wireguard_ad_reseau
+
+[Install]
+WantedBy=multi-user.target

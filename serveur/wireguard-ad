@@ -171,6 +171,16 @@ last_handshake() {
     { wg show wg0 latest-handshakes 2>/dev/null || true; } | awk -v key="$key" '$1 == key { t = $2 } END { print t + 0 }'
 }
 
+# Une clé déposée vient-elle d'un poste absent de la liste ?
+unknown_deposit() {
+    local path name
+    for path in "$KEYS_DIR"/*.pub; do
+        name=$(basename "$path" .pub)
+        [ ! -e "$path" ] || grep -qxF -- "${name^^}" "$AD_LIST" || return 0
+    done
+    return 1
+}
+
 # Enregistrer les clés publiques déposées par les postes. nginx nomme chaque fichier d'après le compte
 # ordinateur authentifié par Kerberos : un poste ne peut déposer que sa propre clé. ACCEPTED : nombre de clés prises.
 take_keys() {
@@ -293,27 +303,34 @@ apply() {
     publish
 }
 
-sync_ad() {
-    local names fresh name removed=0 waiting=0
-    echo "Lecture de l'AD..."
-    names=$(read_ad)
-    [ -n "$names" ] || erreur "aucun poste actif trouvé dans l'AD : rien n'a été modifié"
+# Prendre en compte la liste des postes actifs lue dans l'AD. REMOVED : nombre de postes révoqués
+update_list() {
+    local names=$1 fresh name
+    REMOVED=0
     fresh=$(tr '[:lower:]' '[:upper:]' <<< "$names" | sort -u)
     grep '[a-z]' <<< "$names" | write_file "$LOWERCASE" || true
     while IFS= read -r name; do
         [ -n "$name" ] || continue
         echo "  $name n'est plus actif dans l'AD : accès supprimé"
         forget_client "$name"
-        removed=$((removed + 1))
+        REMOVED=$((REMOVED + 1))
     done < <(comm -23 "$AD_LIST" - <<< "$fresh")
     write_file "$AD_LIST" <<< "$fresh"
+}
+
+sync_ad() {
+    local names name waiting=0
+    echo "Lecture de l'AD..."
+    names=$(read_ad)
+    [ -n "$names" ] || erreur "aucun poste actif trouvé dans l'AD : rien n'a été modifié"
+    update_list "$names"
     take_keys
     drop_old_keys
     apply
     while IFS= read -r name; do
         [ -z "$name" ] || [ -f "$PEERS_DIR/$name-$MONTH.conf" ] || waiting=$((waiting + 1))
     done < "$AD_LIST"
-    echo "$(wc -l < "$AD_LIST") poste(s) actif(s), $removed supprimé(s), $waiting sans clé de ce mois-ci"
+    echo "$(wc -l < "$AD_LIST") poste(s) actif(s), $REMOVED supprimé(s), $waiting sans clé de ce mois-ci"
 }
 
 new_server_key() {
@@ -465,8 +482,12 @@ case "$1" in
     sync)
         sync_ad ;;
     cles)
+        REMOVED=0
+        # Poste inconnu : sans doute créé depuis la dernière synchronisation. Relire l'AD avant de refuser sa clé, car le
+        # poste n'en redépose une qu'une heure après. AD illisible : la liste actuelle est gardée
+        if unknown_deposit && names=$(read_ad) && [ -n "$names" ]; then update_list "$names"; fi
         take_keys
-        [ "$ACCEPTED" -eq 0 ] || apply ;;
+        [ $((ACCEPTED + REMOVED)) -eq 0 ] || apply ;;
     liste)
         list_access ;;
     cle-publique)
@@ -476,8 +497,9 @@ case "$1" in
         [ $# -eq 2 ] || erreur "mettre le nom entre guillemets s'il contient des espaces"
         if [ "$1" = ajouter ]; then add_fixed "$2"; else remove_fixed "$2"; fi ;;
     nouvelle-cle)
+        # Sans relire l'AD : s'il était injoignable, la clé affichée ne serait pas encore en service
         new_server_key
-        sync_ad
+        apply
         echo "Nouvelle clé publique : $(cat server.pub)"
         echo "À reporter à la main dans la configuration des accès fixes." ;;
     tout-effacer)

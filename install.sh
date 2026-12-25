@@ -427,10 +427,11 @@ ecrire_fichiers() {   # tout ce qui est écrit sur le serveur, sous $R
 
     rendre "$MODELES/krb5.conf" "$R/etc/krb5.conf"
     rendre "$MODELES/nginx.conf" "$R/etc/nginx/sites-available/wireguard-ad"
+    rendre "$MODELES/reseau.nft" "$R/etc/wireguard/reseau.nft" 600
     rendre "$MODELES/pare-feu.nft" "$R/etc/wireguard/pare-feu.nft" 600
     install -d -m 755 "$R/etc/nginx/sites-enabled"
     ln -sfn ../sites-available/wireguard-ad "$R/etc/nginx/sites-enabled/wireguard-ad"
-    for f in wireguard-ad-pare-feu.service wireguard-ad-cles.path wireguard-ad-cles.service wireguard-monitor.service wireguard-stats-collector.service wireguard-stats-collector.timer; do
+    for f in wireguard-ad-reseau.service wireguard-ad-pare-feu.service wireguard-ad-cles.path wireguard-ad-cles.service wireguard-monitor.service wireguard-stats-collector.service wireguard-stats-collector.timer; do
         install -m 644 "$MODELES/$f" "$R/etc/systemd/system/$f"
     done
     install -m 644 "$MODELES/logrotate" "$R/etc/logrotate.d/wireguard-ad"
@@ -463,6 +464,11 @@ etape_installation() {
     [ "$(readlink /etc/nginx/sites-enabled/default)" != /etc/nginx/sites-available/default ] || rm -f /etc/nginx/sites-enabled/default
     nginx -t 2>/dev/null || { nginx -t; stop "configuration nginx refusée"; }
     systemctl daemon-reload
+    nft -c -f /etc/wireguard/reseau.nft || stop "règles du trafic VPN refusées"
+    systemctl enable --quiet wireguard-ad-reseau
+    systemctl restart wireguard-ad-reseau
+    # Remis au démarrage après confirmation seulement : sinon, un redémarrage activerait des règles jamais confirmées
+    systemctl disable --quiet --now wireguard-ad-pare-feu 2>/dev/null || true
     [ "$PARE_FEU" = non ] || activer_pare_feu
 
     info "Première synchronisation avec l'AD..."
@@ -497,7 +503,7 @@ activer_pare_feu() {
     else
         nft delete table inet wireguard_ad 2>/dev/null || true
         systemctl stop wireguard-ad-secours.timer 2>/dev/null || true
-        attention "Pare-feu retiré. Corriger les réseaux SSH et relancer install.sh, ou protéger le serveur autrement."
+        attention "Pare-feu retiré, sans effet sur le VPN. Corriger les réseaux SSH et relancer install.sh, ou protéger le serveur autrement."
     fi
 }
 
@@ -528,6 +534,7 @@ verifier() {
     ctrl "Monitoring protégé par mot de passe (401, reçu $code)" test "$code" = 401
     fin=$(openssl x509 -in "/etc/ssl/certs/$WEB_FQDN.crt" -noout -enddate | cut -d= -f2); jours=$((($(date -d "$fin" +%s) - $(date +%s)) / 86400))
     ctrl "Certificat web valable encore $jours jours (jusqu'au $(date -d "$fin" +%d/%m/%Y))" test "$jours" -gt 30
+    ctrl "Règles du trafic VPN actives (réseaux autorisés$([ "$ROUTAGE" != nat ] || echo ", NAT"))" nft list table inet wireguard_ad_reseau
     if [ "$PARE_FEU" = oui ]; then ctrl "Pare-feu actif" nft list table inet wireguard_ad; fi
     [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] || attention "Horloge non synchronisée"
     return $faute

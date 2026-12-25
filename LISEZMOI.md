@@ -69,6 +69,8 @@ Il affiche à la fin la commande `scp` qui renvoie les trois fichiers au serveur
 
 Le pare-feu fourni n'ouvre que le port UDP du VPN à tous, le port 443 aux réseaux internes et SSH aux réseaux que vous indiquez. Après son activation, le script demande d'ouvrir une **nouvelle** connexion SSH. Sans réponse en 90 secondes, il est retiré automatiquement.
 
+Le trafic qui traverse le VPN est réglé à part (`wireguard-ad-reseau`), toujours actif, même si vous refusez ce pare-feu : les clients du VPN ne joignent que les réseaux internes déclarés à l'installation, même si l'un d'eux modifie sa configuration, et pas les autres clients. En mode NAT, ces règles assurent aussi le retour des paquets.
+
 Pour autoriser autre chose (supervision, sauvegarde), créer un fichier dans `/etc/wireguard/pare-feu.d/`, par exemple `supervision.nft` :
 
 ```
@@ -81,6 +83,7 @@ puis lancer `systemctl reload wireguard-ad-pare-feu`.
 
 - Routeur Internet : rediriger le port **UDP** choisi vers le serveur. Ne pas rediriger le port TCP 443, le site web est réservé au réseau interne.
 - En mode « route » seulement : ajouter sur le routeur interne la route du réseau VPN vers le serveur.
+- Sur chaque site, laisser les postes sortir en **UDP 19302 et 3478** (STUN) : c'est ainsi qu'un poste connaît son adresse publique et sait s'il est sur site.
 
 ## Déploiement sur les postes
 
@@ -250,12 +253,13 @@ Sauvegarder `/etc/wireguard`, `/root/wireguard-ad` et le dossier du kit, **dans 
 | Un contrôleur est refusé en LDAPS | Il n'a pas de certificat à son nom, ou celui-ci vient d'une autre autorité. |
 | Le poste ne reçoit rien, 401 dans le journal | Le poste n'a pas présenté de ticket Kerberos : heure du poste, nom du site, enregistrement DNS. |
 | 403 dans le journal | Ticket refusé : le keytab ne correspond plus au compte. Mettre `debug` à la place de `warn` dans `/etc/nginx/sites-available/wireguard-ad`, recharger nginx et lire `kerberos-error.log`. |
-| 404 dans le journal | Normal juste avant un dépôt (`PUT /wireguard-key`). Répété : le poste n'est pas dans les OU choisies, ou la synchronisation n'est pas encore passée. |
+| 404 dans le journal | Normal juste avant un dépôt (`PUT /wireguard-key`). Répété : le poste n'est pas dans les OU choisies, voir `gestion.log`. |
 | Clé déposée mais « Clé refusée » dans `gestion.log` | La raison suit : poste absent des OU choisies, format non valide, ou clé déjà utilisée. |
 | Dépôts sans effet avant 10 minutes | Service `wireguard-ad-cles.path` arrêté : `systemctl status wireguard-ad-cles.path`. |
-| VPN monté mais rien ne répond | Mode « route » : route absente du routeur interne. Sinon, réseau interne oublié dans les réponses. |
+| VPN monté mais rien ne répond | Mode « route » : route absente du routeur interne. Sinon, réseau interne oublié dans les réponses, ou règles effacées par un autre outil : `./install.sh --verifier` le dit, `systemctl restart wireguard-ad-reseau` les remet. |
 | Le VPN ne se monte pas dehors | Redirection UDP du routeur, ou poste jamais démarré sur site depuis la GPO. |
 | Le VPN reste monté sur site | Adresse de sortie Internet de ce site absente des réponses. |
+| « Adresse publique introuvable » dans `agent.log` | Le réseau du poste bloque STUN (UDP 19302 et 3478 en sortie). Le poste prend quand même sa configuration s'il joint le serveur, mais ne monte ni ne retire le VPN. |
 | Monitoring : mot de passe refusé | Compte hors du groupe. Après 3 échecs, attendre 30 minutes. Cause exacte : `journalctl -u wireguard-monitor`. |
 
 Journaux du serveur, dans `/var/log/wireguard-ad/` : `gestion.log` (synchronisations et clés déposées), `acces-fixes.log` (accès fixes créés et supprimés, changements de clé du serveur), `kerberos.log` (demandes des postes), `kerberos-error.log`.
@@ -267,7 +271,7 @@ Sur les postes : retirer la GPO, supprimer les tâches planifiées `WireGuardAD-
 Sur le serveur :
 
 ```
-systemctl disable --now wg-quick@wg0 wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer wireguard-ad-pare-feu
+systemctl disable --now wg-quick@wg0 wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer wireguard-ad-pare-feu wireguard-ad-reseau
 rm /etc/cron.d/wireguard-ad /etc/nginx/sites-enabled/wireguard-ad
 systemctl reload nginx
 ```

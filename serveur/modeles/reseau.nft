@@ -1,0 +1,36 @@
+#!/usr/sbin/nft -f
+# Trafic du VPN : réseaux autorisés, taille des paquets, NAT. Généré par install.sh, chargé par wireguard-ad-reseau.service.
+# Toujours actif, même sans le pare-feu fourni (pare-feu.nft) : ne concerne que ce qui passe par wg0.
+table inet wireguard_ad_reseau
+delete table inet wireguard_ad_reseau
+
+table inet wireguard_ad_reseau {
+    # Réseaux déclarés à l'installation
+    set internes {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { {{virgules:RESEAUX_INTERNES}} }
+    }
+
+    # Un client peut changer les réseaux de sa configuration (AllowedIPs) : c'est donc ici qu'ils sont limités
+    chain transfert {
+        type filter hook forward priority filter; policy accept;
+        iifname != "wg0" oifname != "wg0" accept
+        ct state established,related accept
+        # Pour autoriser les échanges directs entre postes du VPN, mettre accept à la place de drop
+        iifname "wg0" oifname "wg0" drop
+        iifname "wg0" ip daddr @internes accept
+        oifname "wg0" ip saddr @internes accept
+        drop
+    }
+    chain taille_paquets {
+        type filter hook forward priority mangle; policy accept;
+        iifname "wg0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        oifname "wg0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+    }
+    chain sortie {
+        type nat hook postrouting priority srcnat; policy accept;
+        {{REGLE_NAT}}
+    }
+}

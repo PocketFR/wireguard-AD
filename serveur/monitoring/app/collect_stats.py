@@ -436,16 +436,23 @@ def close_removed_peers(current_peers):
                     WHERE public_key = ? ORDER BY id DESC LIMIT 1
                 ''', (public_key,))
                 last = cursor.fetchone()
+                ended = timestamp
+                if last and os.path.exists(os.path.join(PEERS_DIR, f'{client_name}-{month}.conf')):
+                    # Le poste a déposé une autre clé pour le même mois : simple fin de connexion, à son dernier trafic
+                    cursor.execute('SELECT MAX(timestamp) FROM client_traffic WHERE public_key = ?', (public_key,))
+                    event, ended = 'DISCONNECT', cursor.fetchone()[0] or timestamp
+                    reason = 'Clé remplacée'
+                elif month[:2] == '20' and month < previous_month:
+                    event, reason = 'EXPIRED', 'Clé expirée'   # clé d'un mois passé, retirée par la rotation
+                else:
+                    event, reason = 'REVOKED', 'Accès révoqué'
                 if last:
-                    # Clé d'un mois passé : retirée par la rotation. Sinon, l'accès a été supprimé
-                    expired = month[:2] == '20' and month < previous_month
                     cursor.execute('''
                         INSERT INTO connection_logs (timestamp, client_name, client_ip,
                                                     public_key, endpoint, event_type, month)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ''', (timestamp, last[0], last[1], public_key, endpoint,
-                          'EXPIRED' if expired else 'REVOKED', month))
-                    print(f"[{timestamp}] {'Clé expirée' if expired else 'Accès révoqué'}: {last[0]} ({month}), connecté depuis {endpoint}")
+                    ''', (ended, last[0], last[1], public_key, endpoint, event, month))
+                    print(f"[{timestamp}] {reason}: {last[0]} ({month}), connecté depuis {endpoint}")
             cursor.execute('DELETE FROM connection_states WHERE public_key = ?', (public_key,))
 
         conn.commit()

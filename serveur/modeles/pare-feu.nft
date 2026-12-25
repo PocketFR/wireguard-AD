@@ -1,5 +1,6 @@
 #!/usr/sbin/nft -f
-# Pare-feu du serveur VPN. Généré par install.sh, chargé par wireguard-ad-pare-feu.service.
+# Pare-feu du serveur VPN : accès au serveur lui-même. Généré par install.sh, chargé par wireguard-ad-pare-feu.service.
+# Le trafic qui traverse le VPN est réglé à part, dans reseau.nft.
 # Table indépendante : les autres règles du serveur ne sont pas touchées.
 table inet wireguard_ad
 delete table inet wireguard_ad
@@ -30,26 +31,5 @@ table inet wireguard_ad {
         ip saddr @administration tcp dport 22 accept
         # Règles ajoutées par l'administrateur, conservées si install.sh est relancé
         include "/etc/wireguard/pare-feu.d/*.nft"
-    }
-
-    # Concerne seulement le trafic du VPN
-    chain transfert {
-        type filter hook forward priority filter; policy accept;
-        iifname != "wg0" oifname != "wg0" accept
-        ct state established,related accept
-        # Pour autoriser les échanges directs entre postes du VPN, supprimer la ligne suivante
-        iifname "wg0" oifname "wg0" drop
-        iifname "wg0" accept
-        ip saddr @internes accept
-        drop
-    }
-    chain taille_paquets {
-        type filter hook forward priority mangle; policy accept;
-        iifname "wg0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
-        oifname "wg0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
-    }
-    chain sortie {
-        type nat hook postrouting priority srcnat; policy accept;
-        {{REGLE_NAT}}
     }
 }

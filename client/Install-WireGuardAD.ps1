@@ -402,6 +402,7 @@ function Invoke-ControleDomaine {
 }
 
 # Une seule vérification à la fois, entre la boucle et les événements réseau
+$SansAdresse = 0   # échecs de suite de Get-IPPublique, dans la boucle
 function Invoke-Verification([int]$Attente) {
 	$verrou = New-Object System.Threading.Mutex($false, 'Global\WireGuardAD')
 	try { $obtenu = $verrou.WaitOne($Attente) } catch [System.Threading.AbandonedMutexException] { $obtenu = $true }
@@ -410,7 +411,18 @@ function Invoke-Verification([int]$Attente) {
 		if (Test-Path $WireGuard) {
 			Remove-Gestionnaire
 			$ip = Get-IPPublique
-			if ($ip) { if ($IPsDuSite -contains $ip) { Remove-Tunnel } else { Install-Tunnel } }
+			if ($ip) {
+				$script:SansAdresse = 0
+				if ($IPsDuSite -contains $ip) { Remove-Tunnel } else { Install-Tunnel }
+			} else {
+				# Impossible de savoir si le poste est sur site : laisser le VPN en l'état. La configuration, elle, peut être
+				# prise dès que le serveur répond. Prévenir après 5 échecs de suite, une fois, et pas si le réseau est coupé
+				if (Test-ConfigurationAncienne) { Get-Configuration }
+				if ([System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { $script:SansAdresse++ }
+				if ($script:SansAdresse -eq 5) {
+					Write-Journal 'Adresse publique introuvable (STUN, UDP 19302 et 3478 en sortie) : ce réseau bloque peut-être ces ports. VPN laissé en l''état.'
+				}
+			}
 		}
 		if ($EffacerIdentifiants) { Invoke-ControleDomaine }
 	} finally { $verrou.ReleaseMutex(); $verrou.Dispose() }
