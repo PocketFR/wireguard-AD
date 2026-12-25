@@ -5,8 +5,9 @@
 
   À chaque démarrage, ce script :
     - installe WireGuard s'il est absent, ou le met à jour si le MSI est plus récent ;
-    - met en place l'agent, qui récupère la configuration du poste (Kerberos, avec le compte de l'ordinateur), la fait
-      chiffrer par WireGuard, puis monte le VPN hors site et le retire sur site ;
+    - met en place l'agent, qui crée la clé du poste, n'en dépose que la partie publique sur le serveur (Kerberos, avec
+      le compte de l'ordinateur), fait chiffrer la configuration par WireGuard, puis monte le VPN hors site et le retire
+      sur site ;
     - si l'option est active, programme la mise à jour quotidienne de WireGuard par sa propre commande.
   Généré par install.sh : pour changer un réglage, relancer install.sh plutôt que modifier ce fichier.
 #>
@@ -68,7 +69,8 @@ param([switch]$UneFois)
 
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 $UrlConfig      = {{ps:URL_CONFIG}}
-$UrlClePublique = {{ps:PUBKEY_URL}}
+$UrlDepot       = $UrlConfig -replace '/wireguard-config$', '/wireguard-key'   # clé publique du poste
+$UrlClePublique = {{ps:PUBKEY_URL}}                                          # clé publique du serveur
 $IPsDuSite      = {{ps-liste:SITE_PUBLIC_IPS}}
 $Tunnel         = {{ps:TUNNEL}}
 $EffacerIdentifiants = {{ps-bool:OPTION_EFFACEMENT}}
@@ -82,6 +84,7 @@ $EnClair    = "$Dossier\$Tunnel.conf"         # secours, seulement si WireGuard 
 $Temporaire = "$env:SystemRoot\System32\config\systemprofile\$Tunnel.conf.tmp"
 $Depot      = "$env:ProgramFiles\WireGuard\Data\Configurations"   # WireGuard chiffre les fichiers déposés ici
 $Temoin     = "$Dossier\derniere-configuration.txt"               # date de réception, puis empreinte
+$Depose     = "$Dossier\cle-deposee.txt"                          # dépôt de clé sans réponse, effacé quand il aboutit
 $Journal    = "$Dossier\agent.log"                                # sans aucune clé
 Add-Type -AssemblyName System.Security
 
@@ -197,15 +200,56 @@ function Save-Configuration([string]$Texte) {
 	}
 }
 
+# Clé publique correspondant à une clé privée. Rien si la clé privée est absente ou abîmée
+function Get-ClePublique([string]$Privee) {
+	if ($Privee -notmatch '^[A-Za-z0-9+/]{43}=$') { return }
+	$publique = ($Privee | & $OutilWg pubkey 2>$null) -join ''
+	if ($publique -match '^[A-Za-z0-9+/]{43}=$') { return $publique }
+}
+# Configuration de ce poste sur le serveur, avec sa clé publique à la place de la clé privée. Rien s'il n'a pas de clé de
+# ce poste pour ce mois (404). Serveur injoignable : exception
+function Get-ConfigurationPubliee {
+	try {
+		$reponse = Invoke-WebRequest -Uri $UrlConfig -UseDefaultCredentials -UseBasicParsing -TimeoutSec 30
+		if ($reponse.Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($reponse.Content) }
+		return $reponse.Content
+	} catch {
+		if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { return }
+		throw
+	}
+}
+
 # Récupérer la configuration du mois, et ne l'enregistrer que si elle a changé ou n'est pas encore chiffrée.
-# En cas d'échec, l'ancienne est gardée ; nouvel essai 5 minutes après.
+# Si le serveur n'a pas la clé de ce poste (nouveau mois, première installation, clé perdue), le poste en crée une et n'en
+# dépose que la partie publique : la clé privée ne quitte jamais ce PC. L'ancienne configuration n'est remplacée qu'une
+# fois la nouvelle clé acceptée. En cas d'échec, elle est gardée ; nouvel essai 5 minutes après, ou une heure après un dépôt.
 function Get-Configuration {
 	if ($script:DernierEssai -and ((Get-Date) - $script:DernierEssai).TotalMinutes -lt 5) { return }
 	$script:DernierEssai = Get-Date
+	$depot = $false
 	try {
-		$reponse = Invoke-WebRequest -Uri $UrlConfig -UseDefaultCredentials -UseBasicParsing -TimeoutSec 30
-		$texte = if ($reponse.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($reponse.Content) } else { $reponse.Content }
-		if ($reponse.StatusCode -ne 200 -or -not (Test-Configuration $texte)) { return }
+		$privee = Get-Cle (Read-Configuration) 'PrivateKey'
+		$publique = Get-ClePublique $privee
+		$publiee = Get-ConfigurationPubliee
+		if (-not $publique -or (Get-Cle $publiee '# ClePublique') -cne $publique) {
+			if ((Test-Path $Depose) -and [math]::Abs(((Get-Date) - (Get-Item $Depose).LastWriteTime).TotalMinutes) -lt 60) { return }
+			Set-Content -Path $Depose -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+			$depot = $true
+			$privee = (& $OutilWg genkey 2>$null) -join ''
+			$publique = Get-ClePublique $privee
+			if (-not $publique) { throw 'wg.exe n''a pas créé de clé' }
+			Invoke-WebRequest -Uri $UrlDepot -Method Put -Body $publique -ContentType 'text/plain' -UseDefaultCredentials -UseBasicParsing -TimeoutSec 30 | Out-Null
+			$limite = (Get-Date).AddSeconds(60)
+			do {
+				Start-Sleep -Seconds 2
+				try { $publiee = Get-ConfigurationPubliee } catch { $publiee = '' }
+				$acceptee = ((Get-Cle $publiee '# ClePublique') -ceq $publique)
+			} while (-not $acceptee -and (Get-Date) -lt $limite)
+			if (-not $acceptee) { throw 'clé déposée, mais pas prise en compte par le serveur' }
+			Write-Journal 'Nouvelle clé créée par le poste et acceptée par le serveur.'
+		}
+		$texte = $publiee -replace '(?m)^# ClePublique = .*$', "PrivateKey = $privee"
+		if (-not (Test-Configuration $texte)) { return }
 		$empreinte = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($texte)))
 		$connue = Get-Content -Path $Temoin -ErrorAction SilentlyContinue | Select-Object -Last 1
 		$actuelle = Read-Chiffree $Fichier
@@ -213,7 +257,11 @@ function Get-Configuration {
 			if (-not (Save-Configuration $texte)) { return }
 		}
 		Set-Content -Path $Temoin -Value @((Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $empreinte)
-	} catch { }
+		Remove-Item -Path $Depose -Force -ErrorAction SilentlyContinue
+	} catch {
+		# Serveur injoignable : rien d'anormal hors site. Ne noter que l'échec d'un dépôt
+		if ($depot) { Write-Journal "Clé non renouvelée, nouvel essai dans une heure : $($_.Exception.Message)" }
+	}
 }
 # Configuration absente ou illisible, d'un autre mois, ou reçue il y a plus d'une heure
 function Test-ConfigurationAncienne {

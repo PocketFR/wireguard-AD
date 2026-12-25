@@ -1,0 +1,10 @@
+[Unit]
+Description=Enregistrement des clés publiques WireGuard déposées par les postes
+# Le matin, les dépôts s'enchaînent : ne pas limiter le nombre de lancements
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wireguard-ad cles
+StandardOutput=append:/var/log/wireguard-ad/gestion.log
+StandardError=append:/var/log/wireguard-ad/gestion.log

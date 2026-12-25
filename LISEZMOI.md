@@ -2,10 +2,11 @@
 
 Ce kit installe sur Debian 13 un serveur VPN pour les PC Windows d'un domaine Active Directory.
 
-- Chaque ordinateur actif du domaine, dans les OU choisies, reçoit automatiquement son accès VPN.
+- Chaque ordinateur actif du domaine, dans les OU choisies, obtient automatiquement son accès VPN.
 - Le poste récupère sa configuration tout seul, en s'authentifiant avec son compte d'ordinateur (Kerberos). Aucun mot de passe ni fichier à distribuer.
 - Le VPN se monte quand le poste est à l'extérieur et se retire quand il est sur site.
 - Les clés des postes changent tous les mois. Celle du mois précédent reste valable un mois de plus.
+- Chaque poste crée lui-même sa clé privée et la garde. Le serveur ne connaît que la clé publique : une copie volée du serveur ne contient la clé privée d'aucun poste.
 - Un poste désactivé, supprimé ou sorti des OU choisies perd son accès en 10 minutes environ.
 - Une page web, réservée à un groupe AD, montre les postes connectés, le trafic et l'historique. Son onglet **Gestion** permet de créer et supprimer les accès du matériel hors domaine.
 
@@ -17,7 +18,7 @@ Ce kit installe sur Debian 13 un serveur VPN pour les PC Windows d'un domaine Ac
 
 **Le groupe du monitoring donne aussi le droit de gérer le VPN.** Ses membres peuvent créer un accès permanent au réseau interne et changer la clé du serveur. Le réserver aux administrateurs.
 
-**Commencer par un ou deux postes pilotes.** La partie serveur a été essayée de bout en bout sur Debian 13 avec un domaine de test Samba. Les accès fixes et l'onglet Gestion, ajoutés ensuite, l'ont été avec un AD simulé. Les deux scripts PowerShell reprennent des mécanismes utilisés en production ailleurs, mais n'ont pas encore été exécutés sous cette forme sur un domaine Windows.
+**Commencer par un ou deux postes pilotes.** La partie serveur a été essayée de bout en bout sur Debian 13 avec un domaine de test Samba. Les accès fixes, l'onglet Gestion et le dépôt des clés par les postes, ajoutés ensuite, l'ont été avec un AD simulé. Les deux scripts PowerShell reprennent des mécanismes utilisés en production ailleurs, mais n'ont pas encore été exécutés sous cette forme sur un domaine Windows.
 
 ## Prérequis
 
@@ -96,13 +97,25 @@ L'installation produit `Install-WireGuardAD.ps1`, déjà réglé pour votre doma
 |---|---|
 | `C:\Program Files\WireGuardAD\installation.log` | se termine par « Agent VPN en place. » |
 | `C:\Program Files\WireGuardAD\derniere-configuration.txt` | date et heure de la configuration reçue, puis son empreinte |
-| `C:\Program Files\WireGuardAD\agent.log` | « Configuration chiffrée en … s. » |
+| `C:\Program Files\WireGuardAD\agent.log` | « Nouvelle clé créée par le poste et acceptée par le serveur. », puis « Configuration chiffrée en … s. » |
 | Sur site, `Get-Service WireGuardTunnel*` | aucun service |
 | En partage de connexion 4G, une minute après | un service en cours d'exécution, et les partages réseau accessibles |
 
 6. Élargir ensuite la GPO au reste du parc.
 
-Le premier démarrage doit se faire sur site : c'est là que le poste reçoit sa première configuration.
+Le premier démarrage doit se faire sur site : c'est là que le poste dépose sa première clé et reçoit sa configuration.
+
+### Clés des postes
+
+Tout est automatique. Au premier contrôle du mois, sur site ou par le VPN :
+
+1. le poste demande sa configuration. Le serveur répond qu'il n'a pas de clé de ce poste pour ce mois ;
+2. le poste crée une clé privée et dépose la clé publique correspondante, avec son compte d'ordinateur ;
+3. le serveur l'enregistre, et renvoie en quelques secondes une configuration avec une nouvelle adresse et une nouvelle clé partagée. Elle ne contient pas la clé privée : le poste l'ajoute lui-même, puis chiffre le tout.
+
+La clé précédente reste valable pendant ce temps : un VPN en cours n'est pas coupé. Si le dépôt échoue, le poste garde son ancienne configuration et réessaie une heure après. `agent.log` l'indique par « Clé non renouvelée », avec la raison.
+
+Un poste qui ne donne plus signe de vie n'a donc plus de clé valable au bout de deux mois au plus. Il en dépose une nouvelle à son retour sur site. La page **Postes** montre, avec la tuile « Sans clé de … », ceux qui n'ont pas encore déposé celle du mois.
 
 ### Mises à jour de WireGuard
 
@@ -178,7 +191,7 @@ Le kit suppose une autorité de certification intégrée au domaine (rôle « Se
 
 ### Renouvellement
 
-Le certificat web a une durée limitée, souvent deux ans. **S'il expire, les postes ne reçoivent plus leurs clés** et perdent le VPN au plus tard deux mois après. Noter la date. `./install.sh --verifier` le signale quand il reste moins de 30 jours. Pour le renouveler :
+Le certificat web a une durée limitée, souvent deux ans. **S'il expire, les postes ne peuvent plus déposer leurs clés** et perdent le VPN au plus tard deux mois après. Noter la date. `./install.sh --verifier` le signale quand il reste moins de 30 jours. Pour le renouveler :
 
 1. relancer `./install.sh`, garder les réponses, et répondre **non** à « Les garder ? » pour les fichiers de l'AD ;
 2. copier de nouveau le dossier sur le contrôleur de domaine et lancer `Preparer-AD.ps1`, en répondant **n** pour le compte existant (le keytab actuel reste bon) ;
@@ -196,7 +209,7 @@ Le certificat web a une durée limitée, souvent deux ans. **S'il expire, les po
 | Couper un poste | désactiver son compte dans l'AD, puis `wireguard-ad sync` |
 | Afficher la clé publique du serveur | onglet Gestion, ou `wireguard-ad cle-publique` |
 | Changer la clé du serveur | onglet Gestion, ou `wireguard-ad nouvelle-cle` |
-| Tout révoquer | `wireguard-ad tout-effacer` |
+| Tout révoquer (les postes devront repasser sur site) | `wireguard-ad tout-effacer` |
 | Changer un réglage | relancer `./install.sh`, puis remplacer le script de la GPO |
 
 La page de monitoring est à l'adresse choisie à l'installation. S'y connecter avec un compte membre du groupe indiqué.
@@ -227,7 +240,7 @@ Ils ne dépendent pas de l'AD et leur clé ne change pas chaque mois. Pour en cr
 
 ### Sauvegarde
 
-Sauvegarder `/etc/wireguard`, `/root/wireguard-ad` et le dossier du kit, **dans un endroit chiffré** : ces dossiers contiennent toutes les clés. L'historique du monitoring est dans `/opt/wireguard-monitor/data`, le suivi des accès fixes dans `/var/log/wireguard-ad/acces-fixes.log`.
+Sauvegarder `/etc/wireguard`, `/root/wireguard-ad` et le dossier du kit, **dans un endroit chiffré** : ces dossiers contiennent la clé privée du serveur et les clés Kerberos du compte de service. Les clés privées des postes n'y sont pas. L'historique du monitoring est dans `/opt/wireguard-monitor/data`, le suivi des accès fixes dans `/var/log/wireguard-ad/acces-fixes.log`.
 
 ## Dépannage
 
@@ -237,13 +250,15 @@ Sauvegarder `/etc/wireguard`, `/root/wireguard-ad` et le dossier du kit, **dans 
 | Un contrôleur est refusé en LDAPS | Il n'a pas de certificat à son nom, ou celui-ci vient d'une autre autorité. |
 | Le poste ne reçoit rien, 401 dans le journal | Le poste n'a pas présenté de ticket Kerberos : heure du poste, nom du site, enregistrement DNS. |
 | 403 dans le journal | Ticket refusé : le keytab ne correspond plus au compte. Mettre `debug` à la place de `warn` dans `/etc/nginx/sites-available/wireguard-ad`, recharger nginx et lire `kerberos-error.log`. |
-| 404 dans le journal | Le poste est reconnu mais n'est pas dans les OU choisies, ou la synchronisation n'est pas encore passée. |
+| 404 dans le journal | Normal juste avant un dépôt (`PUT /wireguard-key`). Répété : le poste n'est pas dans les OU choisies, ou la synchronisation n'est pas encore passée. |
+| Clé déposée mais « Clé refusée » dans `gestion.log` | La raison suit : poste absent des OU choisies, format non valide, ou clé déjà utilisée. |
+| Dépôts sans effet avant 10 minutes | Service `wireguard-ad-cles.path` arrêté : `systemctl status wireguard-ad-cles.path`. |
 | VPN monté mais rien ne répond | Mode « route » : route absente du routeur interne. Sinon, réseau interne oublié dans les réponses. |
 | Le VPN ne se monte pas dehors | Redirection UDP du routeur, ou poste jamais démarré sur site depuis la GPO. |
 | Le VPN reste monté sur site | Adresse de sortie Internet de ce site absente des réponses. |
 | Monitoring : mot de passe refusé | Compte hors du groupe. Après 3 échecs, attendre 30 minutes. Cause exacte : `journalctl -u wireguard-monitor`. |
 
-Journaux du serveur, dans `/var/log/wireguard-ad/` : `gestion.log` (synchronisations), `acces-fixes.log` (accès fixes créés et supprimés, changements de clé du serveur), `kerberos.log` (demandes des postes), `kerberos-error.log`.
+Journaux du serveur, dans `/var/log/wireguard-ad/` : `gestion.log` (synchronisations et clés déposées), `acces-fixes.log` (accès fixes créés et supprimés, changements de clé du serveur), `kerberos.log` (demandes des postes), `kerberos-error.log`.
 
 ## Désinstallation
 
@@ -252,7 +267,7 @@ Sur les postes : retirer la GPO, supprimer les tâches planifiées `WireGuardAD-
 Sur le serveur :
 
 ```
-systemctl disable --now wg-quick@wg0 wireguard-monitor wireguard-stats-collector.timer wireguard-ad-pare-feu
+systemctl disable --now wg-quick@wg0 wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer wireguard-ad-pare-feu
 rm /etc/cron.d/wireguard-ad /etc/nginx/sites-enabled/wireguard-ad
 systemctl reload nginx
 ```

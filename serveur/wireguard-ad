@@ -2,16 +2,19 @@
 #
 # Gestion des clés WireGuard des postes d'un domaine Active Directory.
 #   - la liste des postes vient de l'AD (comptes ordinateur actifs des OU choisies) ;
-#   - chaque poste reçoit une nouvelle clé par mois, le mois précédent reste valable ;
+#   - chaque poste crée lui-même une clé par mois et ne dépose ici que la clé publique ;
+#     celle du mois précédent reste valable ;
 #   - un poste désactivé, supprimé ou sorti des OU perd son accès à la synchronisation suivante ;
 #   - les accès fixes (routeurs, prestataires...) sont créés à la main, sans rotation de clé.
-# Réglages : /etc/wireguard/vpn.conf. Lancé toutes les 10 minutes par /etc/cron.d/wireguard-ad.
+# Réglages : /etc/wireguard/vpn.conf. Lancé toutes les 10 minutes par /etc/cron.d/wireguard-ad,
+# et à chaque dépôt de clé par wireguard-ad-cles.path.
 
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
 WG_DIR="${WG_DIR:-/etc/wireguard}"
-HOST_DIR="${HOST_DIR:-/var/lib/wireguard-web}"
+HOST_DIR="${HOST_DIR:-/var/lib/wireguard-web}"      # configurations publiées, sans clé privée
+KEYS_DIR="${KEYS_DIR:-/var/lib/wireguard-keys}"     # clés publiques déposées par les postes : <PC>.pub
 LOCK_FILE="${LOCK_FILE:-/run/wireguard-ad.lock}"
 LOCK_WAIT="${LOCK_WAIT:-120}"
 WEB_GROUP="${WEB_GROUP:-www-data}"
@@ -19,7 +22,8 @@ WEB_GROUP="${WEB_GROUP:-www-data}"
 usage() {
     cat <<FIN
 Usage : wireguard-ad <commande>
-  sync               Relire l'AD, puis créer, renouveler et supprimer les accès des postes
+  sync               Relire l'AD, supprimer les accès périmés ou révoqués, prendre les clés en attente
+  cles               Prendre les clés publiques déposées par les postes (lancé à chaque dépôt)
   liste              Afficher les accès fixes et les postes, avec leur dernier contact
   cle-publique       Afficher la clé publique du serveur
   nouvelle-cle       Changer la clé du serveur (coupe tous les VPN en cours, voir LISEZMOI.md)
@@ -64,15 +68,15 @@ fi
 # shellcheck disable=SC1091
 . "$WG_DIR/vpn.conf"
 
-CLIENTS_DIR="$WG_DIR/clients"             # clés et configurations : <PC>/<mois>/
-PEERS_DIR="$WG_DIR/peers.d"               # un pair WireGuard par poste et par mois
+PEERS_DIR="$WG_DIR/peers.d"               # clés acceptées : <PC>-<mois>.conf, et <PC>-<mois>-ancienne.conf
+                                          # pour une clé remplacée en cours de mois
 FIXED_DIR="$WG_DIR/fixed.d"               # un fichier par accès fixe, sans sa clé privée
 FIXED_LOG="${FIXED_LOG:-/var/log/wireguard-ad/acces-fixes.log}"   # suivi, conservé après suppression
 BASE_CONF="$WG_DIR/wg0-base.conf"         # serveur
 WG_CONF="$WG_DIR/wg0.conf"                # assemblé par ce script, ne pas modifier
 AD_LIST="$WG_DIR/ad-clients.txt"
 LOWERCASE="$WG_DIR/ad-minuscules.txt"       # postes dont le nom comporte des minuscules dans l'AD
-ADDRESSES="$CLIENTS_DIR/ip_assignments.txt"  # <PC>:<mois>:<adresse>
+ADDRESSES="$WG_DIR/clients/ip_assignments.txt"  # <PC>:<mois>:<adresse>, déduit de peers.d pour le monitoring
 MONTH=$(date +%Y-%m)
 PREVIOUS=$(date -d "$(date +%Y-%m-15) 1 month ago" +%Y-%m)
 
@@ -84,8 +88,10 @@ if [[ ! $1 =~ ^(liste|cle-publique)$ ]]; then
     exec 9>"$LOCK_FILE"
     flock -w "$LOCK_WAIT" 9 || erreur "une autre exécution est en cours depuis plus de $LOCK_WAIT s"
 fi
-mkdir -p "$CLIENTS_DIR" "$PEERS_DIR" "$FIXED_DIR"
+mkdir -p "${ADDRESSES%/*}" "$PEERS_DIR" "$FIXED_DIR"
 touch "$ADDRESSES" "$AD_LIST" "$LOWERCASE"
+# Seul dossier où nginx peut écrire
+[ -d "$KEYS_DIR" ] || install -d -m 770 -g "$WEB_GROUP" "$KEYS_DIR"
 
 # Écrire l'entrée standard dans un fichier, seulement si le contenu change
 write_file() {
@@ -119,38 +125,33 @@ read_ad() {
 
 forget_client() {
     local name=${1:?}
-    rm -rf "${CLIENTS_DIR:?}/${name:?}"
-    find "${PEERS_DIR:?}" -maxdepth 1 -type f -name "${name:?}-20[0-9][0-9]-[0-9][0-9].conf" -delete
-    grep -v "^$name:" "$ADDRESSES" | write_file "$ADDRESSES" || true
+    find "${PEERS_DIR:?}" -maxdepth 1 -type f \( -name "${name:?}-20[0-9][0-9]-[0-9][0-9].conf" \
+        -o -name "${name:?}-20[0-9][0-9]-[0-9][0-9]-ancienne.conf" \) -delete
 }
 
+# Valeur d'un réglage (« AllowedIPs ») ou d'un commentaire (« Créé par ») d'une clé
+read_value() { sed -nE "/^(# )?$2 ?[:=] ?/{s///p;q}" "$1"; }
+
 # Première adresse libre ; <préfixe>.250.0 et au-delà sont réservées aux accès fixes
-declare -A USED ADDRESS
-load_addresses() {
-    local name month ip
-    USED=(); ADDRESS=()
-    while IFS=: read -r name month ip; do
-        [ -n "$ip" ] || continue
-        USED[$ip]=1; ADDRESS[$name:$month]=$ip
-    done < "$ADDRESSES"
-}
 next_address() {
-    local c d
+    local used c d
+    used=" $(find "$PEERS_DIR" -name '*.conf' -exec sed -nE 's/^AllowedIPs *= *([0-9.]+).*/\1/p' {} + | tr '\n' ' ')"
     for ((c = 0; c < 250; c++)); do
         for ((d = c ? 1 : 10; d < 255; d++)); do
             NEXT="$VPN_PREFIX.$c.$d"
-            [ -n "${USED[$NEXT]:-}" ] || return 0
+            [[ $used == *" $NEXT "* ]] || return 0
         done
     done
     erreur "plus d'adresse libre"
 }
 
-# Configuration à installer sur un client : clé privée, adresse, PSK.
+# Configuration d'un client : ligne de la clé, adresse, PSK.
+# Accès fixe : « PrivateKey = ... ». Poste : « # ClePublique = ... », que le poste remplace par sa clé privée.
 # printf plutôt que cat <<FIN : la clé privée d'un accès fixe ne passe jamais par un fichier temporaire.
 client_conf() {
     printf '%s\n' \
         "[Interface]" \
-        "PrivateKey = $1" \
+        "$1" \
         "Address = $2/16" \
         "DNS = ${VPN_DNS// /, }" \
         "MTU = $VPN_MTU" \
@@ -163,70 +164,104 @@ client_conf() {
         "PersistentKeepalive = 25"
 }
 
-# Clés et configuration du mois en cours pour chaque poste de l'AD
-renew() {
-    local name dir file ip SERVER_KEY
-    SERVER_KEY=$(cat server.pub)
-    load_addresses
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        dir="$CLIENTS_DIR/$name/$MONTH"; file="$dir/$name-$MONTH"
-        mkdir -p "$dir"
-        if [ ! -s "$file.key" ] || [ ! -s "$file.pub" ] || [ ! -s "$file.psk" ]; then
-            wg genkey > "$file.key"
-            wg pubkey < "$file.key" > "$file.pub"
-            wg genpsk > "$file.psk"
-        fi
-        ip=${ADDRESS[$name:$MONTH]:-}
-        if [ -z "$ip" ]; then
-            next_address; ip=$NEXT
-            USED[$ip]=1; ADDRESS[$name:$MONTH]=$ip
-            echo "$name:$MONTH:$ip" >> "$ADDRESSES"
-        fi
-        client_conf "$(cat "$file.key")" "$ip" "$(cat "$file.psk")" | write_file "$file.conf"
-        write_file "$PEERS_DIR/$name-$MONTH.conf" <<FIN
-# Client: $name - $MONTH
-[Peer]
-PublicKey = $(cat "$file.pub")
-PresharedKey = $(cat "$file.psk")
-AllowedIPs = $ip/32
-FIN
-    done < "$AD_LIST"
+# Dernier échange d'une clé avec le serveur, en secondes depuis 1970. 0 : aucun depuis le démarrage du VPN
+last_handshake() {
+    local key
+    key=$(read_value "$1" PublicKey)
+    { wg show wg0 latest-handshakes 2>/dev/null || true; } | awk -v key="$key" '$1 == key { t = $2 } END { print t + 0 }'
 }
 
-# Ne garder que le mois en cours et le précédent
-drop_old_months() {
-    local path name month
-    for path in "$CLIENTS_DIR"/*/20[0-9][0-9]-[0-9][0-9]; do
-        [ -d "$path" ] || continue
-        month=${path##*/}; name=$(basename "${path%/*}")
-        [ "$month" = "$MONTH" ] || [ "$month" = "$PREVIOUS" ] \
-            || rm -rf "${path:?}" "${PEERS_DIR:?}/${name:?}-${month:?}.conf"
+# Enregistrer les clés publiques déposées par les postes. nginx nomme chaque fichier d'après le compte
+# ordinateur authentifié par Kerberos : un poste ne peut déposer que sa propre clé. ACCEPTED : nombre de clés prises.
+take_keys() {
+    local path name key
+    # 32 octets en base64 : le dernier caractère utile n'a que 16 valeurs possibles
+    local pattern='^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$'
+    ACCEPTED=0
+    for path in "$KEYS_DIR"/*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        name=$(basename "$path" .pub); name=${name^^}
+        # nofollow : nginx peut écrire dans ce dossier, un lien n'y a rien à faire
+        key=$(dd if="$path" iflag=nofollow,nonblock bs=64 count=1 status=none 2>/dev/null | tr -d '\0\r\n') || true
+        # Toujours retiré, même refusé : le service serait relancé sans fin
+        rm -rf -- "${path:?}"
+        if ! grep -qxF -- "$name" "$AD_LIST"; then
+            echo "  Clé refusée : $name n'est pas un poste actif de l'AD"
+        elif [[ ! $key =~ $pattern ]]; then
+            echo "  Clé refusée pour $name : format non valide"
+        elif grep -qsxF -- "PublicKey = $key" "$PEERS_DIR/$name-$MONTH.conf"; then
+            echo "  Clé de $name déjà enregistrée"
+        elif grep -rqsF -- "$key" "$PEERS_DIR" "$FIXED_DIR" server.pub; then
+            echo "  Clé refusée pour $name : déjà utilisée"
+        else
+            register_key "$name" "$key"
+            ACCEPTED=$((ACCEPTED + 1))
+        fi
     done
-    find "${CLIENTS_DIR:?}" -mindepth 1 -maxdepth 1 -type d -empty -delete
-    grep -E ":($MONTH|$PREVIOUS):" "$ADDRESSES" | write_file "$ADDRESSES" || true
 }
 
-# Configuration du mois, un fichier par poste : nginx ne sert que <mois>/<PC du ticket Kerberos>.conf
+# Mettre en service la clé d'un poste pour le mois en cours, avec une nouvelle adresse et une nouvelle PSK
+register_key() {
+    local name=$1 key=$2 current="$PEERS_DIR/$1-$MONTH.conf" previous="$PEERS_DIR/$1-$MONTH-ancienne.conf"
+    # Remplacement en cours de mois. Le poste est peut-être en train d'utiliser l'ancienne clé, et ne reçoit la
+    # réponse que par elle : la garder. S'il y en a déjà deux, celle qui n'a jamais servi est perdue
+    if [ -f "$current" ]; then
+        if [ -f "$previous" ] && [ "$(last_handshake "$current")" -eq 0 ]; then rm -f "${current:?}"
+        else mv -f "$current" "$previous"; fi
+    fi
+    next_address
+    write_file "$current" <<FIN
+# Client: $name - $MONTH
+# Déposée le: $(date '+%F %T')
+[Peer]
+PublicKey = $key
+PresharedKey = $(wg genpsk)
+AllowedIPs = $NEXT/32
+FIN
+    echo "  Nouvelle clé de $name, adresse $NEXT"
+}
+
+# Retirer les clés périmées : celles du mois en cours et du mois précédent restent valables
+drop_old_keys() {
+    local path current
+    for path in "$PEERS_DIR"/*.conf; do
+        [[ ${path##*/} =~ -(20[0-9]{2}-[0-9]{2})(-ancienne)?\.conf$ ]] || continue
+        [ "${BASH_REMATCH[1]}" = "$MONTH" ] || [ "${BASH_REMATCH[1]}" = "$PREVIOUS" ] || rm -f "${path:?}"
+    done
+    # Clé remplacée : inutile dès que le poste s'est connecté avec la nouvelle, et seulement si elle ne sert plus
+    # depuis 10 minutes, pour ne jamais couper une connexion en cours
+    for path in "$PEERS_DIR"/*-ancienne.conf; do
+        [ -f "$path" ] || continue
+        current="${path%-ancienne.conf}.conf"
+        if [ -f "$current" ] && [ "$(last_handshake "$current")" -gt 0 ] &&
+           [ $(($(date +%s) - $(last_handshake "$path"))) -gt 600 ]; then rm -f "${path:?}"; fi
+    done
+}
+
+# Configuration du mois, un fichier par poste : nginx ne sert que <mois>/<PC du ticket Kerberos>.conf.
+# Un poste qui n'a pas encore déposé de clé ce mois-ci reçoit 404, et en dépose une.
 publish() {
-    local dir="${HOST_DIR:?}/${MONTH:?}" path name
+    local dir="${HOST_DIR:?}/${MONTH:?}" path name conf ip SERVER_KEY
+    SERVER_KEY=$(cat server.pub)
     install -d -m 750 -g "$WEB_GROUP" "$HOST_DIR" "$dir"
     cmp -s server.pub "$HOST_DIR/server.pub" || install -m 640 -g "$WEB_GROUP" server.pub "$HOST_DIR/server.pub"
-    for path in "$CLIENTS_DIR"/*/"$MONTH"/*.conf; do
+    for path in "$PEERS_DIR"/*-"$MONTH".conf; do
         [ -f "$path" ] || continue
-        name=$(basename "$path" "-$MONTH.conf")
-        cmp -s "$path" "$dir/$name.conf" && continue
-        install -m 640 -g "$WEB_GROUP" "$path" "$dir/$name.conf.tmp"
+        name=$(basename "$path" "-$MONTH.conf"); ip=$(read_value "$path" AllowedIPs)
+        conf=$(client_conf "# ClePublique = $(read_value "$path" PublicKey)" "${ip%/32}" "$(read_value "$path" PresharedKey)")
+        [ "$conf" != "$(cat "$dir/$name.conf" 2>/dev/null)" ] || continue
+        install -m 640 -g "$WEB_GROUP" /dev/null "$dir/$name.conf.tmp"
+        printf '%s\n' "$conf" > "$dir/$name.conf.tmp"
         mv -f "$dir/$name.conf.tmp" "$dir/$name.conf"
     done
     # Le ticket Kerberos porte le nom écrit dans l'AD, parfois en minuscules : lien vers le vrai fichier
     while IFS= read -r name; do
-        [ -z "$name" ] || ln -sfn "${name^^}.conf" "$dir/$name.conf"
+        [ ! -f "$dir/${name^^}.conf" ] || ln -sfn "${name^^}.conf" "$dir/$name.conf"
     done < "$LOWERCASE"
     for path in "$dir"/*.conf; do
         [ -e "$path" ] || [ -L "$path" ] || continue
         name=$(basename "$path" .conf)
-        [ -d "$CLIENTS_DIR/${name^^}/$MONTH" ] || rm -f "${path:?}"
+        [ -f "$PEERS_DIR/${name^^}-$MONTH.conf" ] || rm -f "${path:?}"
         [ "$name" = "${name^^}" ] || grep -qxF -- "$name" "$LOWERCASE" || rm -f "${path:?}"
     done
     # Configurations des autres mois, puis leurs dossiers vides
@@ -243,6 +278,12 @@ apply() {
             [ ! -f "$path" ] || { echo; cat "$path"; }
         done
     } | write_file "$WG_CONF"
+    # Avant la prise en compte par WireGuard : le monitoring y lit le nom de chaque adresse
+    for path in "$PEERS_DIR"/*.conf; do
+        [ ! -f "$path" ] || cat "$path"
+    done | awk '
+        /^# Client: / { line = substr($0, 11); name = substr(line, 1, length(line) - 10); month = substr(line, length(line) - 6) }
+        /^AllowedIPs/ { sub(/\/32$/, "", $3); print name ":" month ":" $3 }' | write_file "$ADDRESSES"
     if systemctl is-active --quiet wg-quick@wg0; then
         wg syncconf wg0 <(wg-quick strip "$WG_CONF")
     else
@@ -253,7 +294,7 @@ apply() {
 }
 
 sync_ad() {
-    local names fresh name removed=0
+    local names fresh name removed=0 waiting=0
     echo "Lecture de l'AD..."
     names=$(read_ad)
     [ -n "$names" ] || erreur "aucun poste actif trouvé dans l'AD : rien n'a été modifié"
@@ -266,10 +307,13 @@ sync_ad() {
         removed=$((removed + 1))
     done < <(comm -23 "$AD_LIST" - <<< "$fresh")
     write_file "$AD_LIST" <<< "$fresh"
-    renew
-    drop_old_months
+    take_keys
+    drop_old_keys
     apply
-    echo "$(wc -l < "$AD_LIST") poste(s) actif(s), $removed supprimé(s)"
+    while IFS= read -r name; do
+        [ -z "$name" ] || [ -f "$PEERS_DIR/$name-$MONTH.conf" ] || waiting=$((waiting + 1))
+    done < "$AD_LIST"
+    echo "$(wc -l < "$AD_LIST") poste(s) actif(s), $removed supprimé(s), $waiting sans clé de ce mois-ci"
 }
 
 new_server_key() {
@@ -296,8 +340,6 @@ fixed_file() {
     done
     return 1
 }
-# Valeur d'un commentaire (« Créé par ») ou d'un réglage (« AllowedIPs ») d'un accès fixe
-fixed_value() { sed -nE "/^(# )?$2 ?[:=] ?/{s///p;q}" "$1"; }
 
 check_author() {
     local pattern="^[[:alnum:]][[:alnum:] ._@()'’-]{0,79}\$"
@@ -367,7 +409,7 @@ FIN
     fi
     log_fixed création "$name" "$NEXT" "$AUTHOR"
     flock -u 9
-    conf=$(client_conf "$private" "$NEXT" "$psk")
+    conf=$(client_conf "PrivateKey = $private" "$NEXT" "$psk")
     [ -t 1 ] || { printf '%s\n' "$conf"; return 0; }
     echo "Accès « $name » créé et actif, adresse $NEXT."
     echo "Cette configuration ne sera plus jamais affichée : la clé privée n'est pas conservée."
@@ -383,7 +425,7 @@ remove_fixed() {
         erreur "aucun accès fixe nommé « $1 »"
     fi
     check_author
-    name=$(basename "$path" .conf); ip=$(fixed_value "$path" AllowedIPs)
+    name=$(basename "$path" .conf); ip=$(read_value "$path" AllowedIPs)
     rm -f "${path:?}"
     apply >&2
     log_fixed suppression "$name" "${ip%/32}" "$AUTHOR"
@@ -391,7 +433,7 @@ remove_fixed() {
 }
 
 list_access() {
-    local path name month ip key last now LAST
+    local path name ip key last now LAST
     declare -A seen
     now=$(date +%s)
     while read -r key last; do seen[$key]=$last; done < <(wg show wg0 latest-handshakes 2>/dev/null || true)
@@ -405,22 +447,26 @@ list_access() {
     echo 'ACCÈS FIXE                               ADRESSE         CRÉÉ LE           DERNIER CONTACT  PAR'
     for path in "$FIXED_DIR"/*.conf; do
         [ -f "$path" ] || continue
-        name=$(basename "$path" .conf); ip=$(fixed_value "$path" AllowedIPs)
-        last_contact "$(fixed_value "$path" PublicKey)"
+        name=$(basename "$path" .conf); ip=$(read_value "$path" AllowedIPs)
+        last_contact "$(read_value "$path" PublicKey)"
         printf '%s%*s %-15s %-17s %-16s %s\n' "$name" $((40 - ${#name})) '' "${ip%/32}" \
-            "$(fixed_value "$path" 'Créé le')" "$LAST" "$(fixed_value "$path" 'Créé par')"
+            "$(read_value "$path" 'Créé le')" "$LAST" "$(read_value "$path" 'Créé par')"
     done
     printf '\n%-16s %-8s %-15s %s\n' POSTE MOIS ADRESSE 'DERNIER CONTACT (depuis le démarrage du VPN)'
-    sort "$ADDRESSES" | while IFS=: read -r name month ip; do
-        key=$(cat "$CLIENTS_DIR/$name/$month/$name-$month.pub" 2>/dev/null) || continue
-        last_contact "$key"
-        printf '%-16s %-8s %-15s %s\n' "$name" "$month" "$ip" "$LAST"
+    for path in "$PEERS_DIR"/*.conf; do
+        [ -f "$path" ] || continue
+        name=$(read_value "$path" Client); ip=$(read_value "$path" AllowedIPs)
+        last_contact "$(read_value "$path" PublicKey)"
+        printf '%-16s %-8s %-15s %s\n' "${name%??????????}" "${name: -7}" "${ip%/32}" "$LAST"
     done
 }
 
 case "$1" in
     sync)
         sync_ad ;;
+    cles)
+        take_keys
+        [ "$ACCEPTED" -eq 0 ] || apply ;;
     liste)
         list_access ;;
     cle-publique)
@@ -442,7 +488,7 @@ case "$1" in
         : | write_file "$AD_LIST"
         new_server_key
         apply
-        echo "Terminé. La prochaine synchronisation recréera les accès des postes actifs dans l'AD." ;;
+        echo "Terminé. Chaque poste actif dans l'AD déposera une nouvelle clé à son prochain passage sur site." ;;
     *)
         usage ;;
 esac

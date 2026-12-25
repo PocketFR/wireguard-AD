@@ -430,7 +430,7 @@ ecrire_fichiers() {   # tout ce qui est écrit sur le serveur, sous $R
     rendre "$MODELES/pare-feu.nft" "$R/etc/wireguard/pare-feu.nft" 600
     install -d -m 755 "$R/etc/nginx/sites-enabled"
     ln -sfn ../sites-available/wireguard-ad "$R/etc/nginx/sites-enabled/wireguard-ad"
-    for f in wireguard-ad-pare-feu.service wireguard-monitor.service wireguard-stats-collector.service wireguard-stats-collector.timer; do
+    for f in wireguard-ad-pare-feu.service wireguard-ad-cles.path wireguard-ad-cles.service wireguard-monitor.service wireguard-stats-collector.service wireguard-stats-collector.timer; do
         install -m 644 "$MODELES/$f" "$R/etc/systemd/system/$f"
     done
     install -m 644 "$MODELES/logrotate" "$R/etc/logrotate.d/wireguard-ad"
@@ -465,11 +465,11 @@ etape_installation() {
     systemctl daemon-reload
     [ "$PARE_FEU" = non ] || activer_pare_feu
 
-    info "Première synchronisation avec l'AD (quelques minutes pour un grand parc)..."
+    info "Première synchronisation avec l'AD..."
     /usr/local/sbin/wireguard-ad sync 2>&1 | sed 's/^/     /'
     systemctl restart wg-quick@wg0
-    systemctl enable --quiet nginx wireguard-monitor wireguard-stats-collector.timer cron
-    systemctl restart nginx wireguard-monitor wireguard-stats-collector.timer
+    systemctl enable --quiet nginx wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer cron
+    systemctl restart nginx wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer
     ok "Services démarrés"
 }
 intermediaires() {
@@ -502,16 +502,16 @@ activer_pare_feu() {
 }
 
 verifier() {
-    local faute=0 s dc n p code jours fin cc
+    local faute=0 s dc n p code depot jours fin cc
     ctrl() { if "${@:2}" > /dev/null 2>&1; then ok "$1"; else echec "$1"; faute=1; fi; }
-    for s in wg-quick@wg0 nginx wireguard-monitor wireguard-stats-collector.timer cron; do ctrl "Service $s actif" systemctl is-active --quiet "$s"; done
+    for s in wg-quick@wg0 nginx wireguard-ad-cles.path wireguard-monitor wireguard-stats-collector.timer cron; do ctrl "Service $s actif" systemctl is-active --quiet "$s"; done
     ctrl "Le VPN écoute sur le port UDP $VPN_PORT" test "$(wg show wg0 listen-port 2>/dev/null)" = "$VPN_PORT"
     ctrl "Routage IPv4 activé" test "$(sysctl -n net.ipv4.ip_forward)" = 1
     ctrl "$WEB_FQDN mène à ce serveur" test "$(dig +short A "$WEB_FQDN" | tail -n 1)" = "$SERVEUR_IP"
     KEYTAB_AD=/etc/wireguard/ad-sync.keytab; CA=/etc/wireguard/autorite-ad.pem
     for dc in $AD_DCS; do DC_TEST=$dc; ctrl "AD lisible par $dc" ldap -b '' -s base defaultNamingContext; done; DC_TEST=""
     n=$(grep -c . /etc/wireguard/ad-clients.txt || true); p=$(find /var/lib/wireguard-web -type f -name '*.conf' | wc -l)
-    ctrl "$n poste(s) dans l'AD, $p configuration(s) prête(s)" test "$n" -gt 0 -a "$n" = "$p"
+    ctrl "$n poste(s) dans l'AD, $p avec une clé de ce mois-ci" test "$n" -gt 0
     p=(--silent --output /dev/null --max-time 15 --cacert "$CA" --resolve "$WEB_FQDN:443:127.0.0.1" --write-out '%{http_code}')
     code=$(curl "${p[@]}" "https://$WEB_FQDN/wireguard-config" || true)
     ctrl "Configuration refusée sans authentification (401, reçu $code)" test "$code" = 401
@@ -519,9 +519,11 @@ verifier() {
     cc=$(mktemp)
     if KRB5CCNAME="FILE:$cc" kinit -k -t "$KEYTAB_AD" "$AD_SERVICE@$AD_REALM" 2>/dev/null; then
         code=$(KRB5CCNAME="FILE:$cc" curl "${p[@]}" --negotiate -u : "https://$WEB_FQDN/wireguard-config" || true)
-    else code=kinit; fi
+        depot=$(KRB5CCNAME="FILE:$cc" curl "${p[@]}" --negotiate -u : -X PUT -d essai "https://$WEB_FQDN/wireguard-key" || true)
+    else code=kinit depot=kinit; fi
     rm -f "${cc:?}"
     ctrl "Authentification Kerberos fonctionnelle (404 attendu pour un compte qui n'est pas un poste, reçu $code)" test "$code" = 404
+    ctrl "Dépôt de clé réservé aux postes (409 attendu pour ce compte, reçu $depot)" test "$depot" = 409
     code=$(curl "${p[@]}" "https://$WEB_FQDN/" || true)
     ctrl "Monitoring protégé par mot de passe (401, reçu $code)" test "$code" = 401
     fin=$(openssl x509 -in "/etc/ssl/certs/$WEB_FQDN.crt" -noout -enddate | cut -d= -f2); jours=$((($(date -d "$fin" +%s) - $(date +%s)) / 86400))
@@ -543,7 +545,7 @@ etape_fin() {
      3. Déployer par GPO le script de démarrage $ECHANGE/Install-WireGuardAD.ps1,
         avec à côté l'installeur officiel wireguard-amd64-<version>.msi (https://download.wireguard.com/windows-client/).
         $([ "$OPTION_MAJ" = non ] || printf 'Ce MSI ne sert qu%sà la première installation : les postes se mettent ensuite à jour seuls.\n        ' "'")Commencer par un ou deux postes pilotes : détails dans LISEZMOI.md.
-     4. Sauvegarder /etc/wireguard dans un endroit chiffré : il contient toutes les clés.
+     4. Sauvegarder /etc/wireguard dans un endroit chiffré : il contient la clé privée du serveur.
 
    Commandes utiles : wireguard-ad liste, wireguard-ad sync, $ICI/install.sh --verifier
 FIN

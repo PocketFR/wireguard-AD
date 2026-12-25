@@ -5,28 +5,30 @@ const PERIODS = [['6 h', 6], ['12 h', 12], ['24 h', 24], ['7 jours', 168], ['30 
 const DAY = 864e5;
 
 // Regrouper les clés mensuelles d'un même poste ; sessions : historique de 30 jours
-function buildHosts(peers, sessions) {
-  const current = peers.map(p => p.month).filter(isMonth).sort().pop() || null;
+// names : postes actifs dans l'AD, y compris ceux qui n'ont encore déposé aucune clé
+function buildHosts({ peers, hosts: names, month: current }, sessions) {
   const lastSession = new Map();
   for (const s of sessions) if (!lastSession.has(s.client_name)) lastSession.set(s.client_name, s);
-  const byName = new Map();
+  const byName = new Map(names.map(name => [name, []]));
   for (const peer of peers) byName.set(peer.client_name, [...(byName.get(peer.client_name) || []), peer]);
 
   return [...byName].map(([name, keys]) => {
-    keys.sort((a, b) => b.month.localeCompare(a.month));
-    const active = keys.reduce((best, k) => k.last_handshake > best.last_handshake ? k : best, keys[0]);
-    const currentKey = keys.find(k => k.month === current), session = lastSession.get(label(keys[0]));
-    const config = currentKey?.deployment?.deployed;
+    // La clé en service d'abord, puis celles qu'elle remplace
+    const inUse = k => k.key?.deposited_at && !k.key.replaced ? 1 : 0;
+    keys.sort((a, b) => b.month.localeCompare(a.month) || inUse(b) - inUse(a));
+    const active = keys.reduce((best, k) => k.last_handshake > best.last_handshake ? k : best, keys[0] || { last_handshake: 0 });
+    const currentKey = keys.find(k => k.month === current && inUse(k)), title = keys.length ? label(keys[0]) : name;
+    const fixed = keys.length > 0 && !isMonth(keys[0].month), session = lastSession.get(title);
     // wg oublie les contacts antérieurs à son démarrage : compléter avec l'historique
     const seen = active.last_handshake ? new Date(active.last_handshake * 1000) : session ? session.end || session.start : null;
     return {
-      name, keys, label: label(keys[0]), fixed: !isMonth(keys[0].month), current,
+      name, keys, label: title, fixed, current,
       online: keys.some(k => k.is_online), seen,
       key: active.last_handshake ? active.month : session?.month || null,
       ip: (active.last_handshake ? active : currentKey || active).client_ip,
       endpoint: active.last_handshake ? active.endpoint : session?.endpoint || null,
-      config: config === true ? 'ok' : config === false ? 'missing' : 'none',
-      configAt: config === true ? parseDate(currentKey.deployment.last_download) : null,
+      config: fixed ? 'none' : currentKey ? 'ok' : 'missing',
+      configAt: currentKey ? parseDate(currentKey.key.deposited_at) : null,
       rx: keys.reduce((sum, k) => sum + k.transfer_rx, 0), tx: keys.reduce((sum, k) => sum + k.transfer_tx, 0)
     };
   });
@@ -36,7 +38,7 @@ const FILTERS = {
   tous: { label: () => 'Tous les accès', test: () => true, sub: hosts => { const n = hosts.filter(x => x.fixed).length; return n ? `dont ${plural(n, 'accès fixe', 'accès fixes')}` : ''; } },
   enligne: { label: () => 'En ligne', test: x => x.online, sub: () => 'en ce moment' },
   jour: { label: () => 'Vus en 24 h', test: x => x.online || (x.seen && Date.now() - x.seen < DAY), sub: () => 'par le VPN' },
-  config: { label: month => `Sans la configuration ${ofMonth(month)}`, test: x => x.config === 'missing', sub: () => 'd’après les journaux' },
+  config: { label: month => `Sans clé ${ofMonth(month)}`, test: x => x.config === 'missing', sub: () => 'à déposer par le poste' },
   absents: { label: () => 'Sans connexion', test: x => !x.online && !x.seen, sub: () => 'par le VPN en 30 jours' }
 };
 const ipKey = ip => (ip || '').split('.').map(n => n.padStart(3, '0')).join('.');
@@ -44,7 +46,7 @@ const COLUMNS = {
   etat: { label: 'État', value: x => x.online ? 1 : 0, first: 'desc' },
   poste: { label: 'Poste', value: x => x.label.toLowerCase(), first: 'asc' },
   vu: { label: 'Dernière activité', value: x => x.online ? Infinity : +(x.seen || 0), first: 'desc' },
-  config: { label: 'Configuration', value: x => +(x.configAt || (x.config === 'missing' ? 1 : 0)), first: 'desc' },
+  config: { label: 'Clé du mois', value: x => +(x.configAt || (x.config === 'missing' ? 1 : 0)), first: 'desc' },
   ip: { label: 'Adresse VPN', value: x => ipKey(x.ip), first: 'asc', cls: 'opt' },
   public: { label: 'Adresse publique', value: x => ipKey((x.endpoint || '').split(':')[0]), first: 'desc', cls: 'opt-s' },
   trafic: { label: 'Trafic', value: x => x.rx + x.tx, first: 'desc', cls: 'num opt-s' }
@@ -63,7 +65,7 @@ const view = {
   filter: Object.hasOwn(FILTERS, params.get('filtre') || '') ? params.get('filtre') : 'tous',
   search: params.get('q') || '', sort: 'vu', direction: 'desc'
 };
-let peers = [], sessions = [], hosts = [], opened = null;
+let data = null, peers = [], sessions = [], hosts = [], opened = null;
 
 function saveView() {
   const next = new URLSearchParams();
@@ -75,8 +77,8 @@ function saveView() {
 const stateBadge = host => h('span', { class: host.online ? 'state on' : 'state' }, host.online ? 'En ligne' : 'Hors ligne');
 const oldKey = host => !host.fixed && host.key && host.key !== host.current;
 function configText(host) {
-  if (host.config === 'ok') return h('span', { title: fullDate(host.configAt) }, `Récupérée ${relative(host.configAt)}`);
-  return host.config === 'missing' ? h('span', { class: 'tag warn', title: 'Aucune récupération dans les journaux du serveur' }, 'Non récupérée') : h('span', { class: 'muted' }, host.fixed ? 'Manuelle' : '—');
+  if (host.config === 'ok') return h('span', { title: fullDate(host.configAt) }, `Déposée ${relative(host.configAt)}`);
+  return host.config === 'missing' ? h('span', { class: 'tag warn', title: 'Le poste n’a pas encore créé sa clé du mois' }, 'Non déposée') : h('span', { class: 'muted' }, host.fixed ? 'Manuelle' : '—');
 }
 const seenText = host => host.seen ? h('span', { title: fullDate(host.seen) }, relative(host.seen)) : h('span', { class: 'muted' }, 'Aucune en 30 jours');
 
@@ -91,7 +93,7 @@ function renderHead() {
       view.direction = view.sort === id ? (view.direction === 'asc' ? 'desc' : 'asc') : c.first;
       view.sort = id;
       render();
-    } }, id === 'config' && hosts.length ? `Configuration ${ofMonth(hosts[0].current)}` : c.label))));
+    } }, id === 'config' && hosts.length ? `Clé ${ofMonth(hosts[0].current)}` : c.label))));
 }
 function renderRows() {
   const list = selectHosts(hosts, view);
@@ -99,7 +101,7 @@ function renderRows() {
     h('td', {}, stateBadge(x)),
     h('td', {}, h('button', { type: 'button', class: 'name', 'data-id': `poste-${x.name}`, onclick: () => openSheet(x.name) }, x.label), oldKey(x) && h('span', { class: 'tag', title: 'Dernière connexion faite avec une clé d’un mois précédent' }, `clé ${ofMonth(x.key)}`)),
     h('td', {}, seenText(x)), h('td', {}, configText(x)),
-    h('td', { class: 'mono opt' }, x.ip), h('td', { class: 'mono opt-s' }, x.endpoint || '—'),
+    h('td', { class: 'mono opt' }, x.ip || '—'), h('td', { class: 'mono opt-s' }, x.endpoint || '—'),
     h('td', { class: 'num opt-s', title: `${bytes(x.tx)} vers le poste, ${bytes(x.rx)} depuis le poste` }, x.rx + x.tx ? bytes(x.rx + x.tx) : '—')
   )) : [h('tr', {}, h('td', { class: 'empty', colspan: 7 }, 'Aucun poste ne correspond à cette recherche.'))]));
   const narrowed = view.filter !== 'tous' || view.search.trim();
@@ -115,9 +117,9 @@ function render() {
 function setFilter(id) { view.filter = view.filter === id ? 'tous' : id; saveView(); render(); }
 
 async function refreshPeers() {
-  const data = await getJson('/api/peers');
+  data = await getJson('/api/peers');
   peers = data.peers;
-  hosts = buildHosts(peers, sessions);
+  hosts = buildHosts(data, sessions);
   reportSuccess();
   if (!getSelection().isCollapsed) return;   // ne pas défaire une sélection en cours de copie
   render();
@@ -125,7 +127,7 @@ async function refreshPeers() {
 }
 async function refreshSessions() {
   sessions = buildSessions((await getJson('/api/connection_logs?limit=20000')).logs);
-  if (peers.length) { hosts = buildHosts(peers, sessions); render(); if (opened) renderSheet(); }
+  if (data) { hosts = buildHosts(data, sessions); render(); if (opened) renderSheet(); }
 }
 
 // Graphique général
@@ -187,8 +189,8 @@ function renderSheet() {
   const recent = sessions.filter(s => s.client_name === x.label).slice(0, 8);
   $('sheet-sessions').replaceChildren(...(recent.length ? recent.map(s => h('tr', {}, ...sessionCells(s))) : [h('tr', {}, h('td', { class: 'empty', colspan: 4 }, 'Aucune connexion en 30 jours.'))]));
   $('sheet-keys').replaceChildren(...x.keys.map(k => h('tr', {},
-    h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente'), h('td', { class: 'mono' }, k.client_ip),
-    h('td', {}, k.deployment?.deployed ? `${relative(parseDate(k.deployment.last_download))}, ${plural(k.deployment.download_count, 'fois', 'fois')} d’après les journaux` : k.deployment?.deployed === false ? 'Aucune trace dans les journaux' : '—'),
+    h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente', k.key?.replaced && h('span', { class: 'tag', title: 'Remplacée en cours de mois. Retirée dès que le poste s’est connecté avec la nouvelle' }, 'remplacée')), h('td', { class: 'mono' }, k.client_ip),
+    h('td', {}, k.key?.deposited_at ? h('span', { title: fullDate(parseDate(k.key.deposited_at)) }, relative(parseDate(k.key.deposited_at))) : '—'),
     h('td', { class: 'opt-s' }, k.last_seen ? relative(parseDate(k.last_seen)) : '—'), h('td', { class: 'num opt-s' }, bytes(k.transfer_rx + k.transfer_tx)))));
 }
 function sessionCells(s) {

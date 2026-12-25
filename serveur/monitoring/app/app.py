@@ -14,7 +14,6 @@ import json
 import math
 import os
 import glob
-import gzip
 import hashlib
 import hmac
 import shlex
@@ -48,7 +47,6 @@ AD_LDAP_URI = ' '.join(f'ldaps://{dc}' for dc in CONFIG['AD_DCS'].split())
 AD_CA_CERT = "/etc/wireguard/autorite-ad.pem"
 AD_NETBIOS = CONFIG['AD_NETBIOS']
 AD_DOMAIN = CONFIG['AD_DOMAIN']
-AD_REALM = CONFIG['AD_REALM']
 AD_BASE_DN = CONFIG['AD_BASE_DN']
 AD_GROUP_DN = CONFIG['AD_ADMIN_GROUP']
 
@@ -137,8 +135,8 @@ DB_PATH = "/opt/wireguard-monitor/data/stats.db"
 CLIENTS_MAPPING = "/etc/wireguard/clients/ip_assignments.txt"
 FIXED_DIR = "/etc/wireguard/fixed.d"  # accès fixes : un fichier par accès
 SERVER_PUBLIC_KEY = "/etc/wireguard/server.pub"
-CLIENTS_DIR = "/etc/wireguard/clients"
-NGINX_KERBEROS_LOG = "/var/log/wireguard-ad/kerberos.log"
+PEERS_DIR = "/etc/wireguard/peers.d"  # clés des postes : un fichier par clé
+AD_LIST = "/etc/wireguard/ad-clients.txt"  # postes actifs dans l'AD
 
 def init_db():
     """Initialiser la base de données SQLite"""
@@ -256,132 +254,31 @@ def load_fixed_peer_names():
     """Noms des accès fixes : {adresse: nom}"""
     return {item['client_ip']: item['name'] for item in load_fixed_access()}
 
-# Cache des journaux de téléchargement déjà analysés.
-# Clé : (inode, taille, date de modification), donc une archive simplement renommée
-# par logrotate n'est pas relue, et un fichier modifié (journal du jour) l'est toujours.
-_download_log_cache = {}
-_download_log_lock = threading.Lock()
+def load_host_keys():
+    """Clés déposées par les postes : {clé publique: {'deposited_at', 'replaced'}}"""
+    keys = {}
+    for path in glob.glob(os.path.join(PEERS_DIR, "*.conf")):
+        public_key = deposited_at = None
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('# Déposée le:'):
+                        deposited_at = line.split(':', 1)[1].strip().replace(' ', 'T')
+                    elif line.startswith('PublicKey'):
+                        public_key = line.split('=', 1)[1].strip()
+        except FileNotFoundError:
+            continue  # clé remplacée ou retirée entre-temps
+        if public_key:
+            keys[public_key] = {'deposited_at': deposited_at, 'replaced': path.endswith('-ancienne.conf')}
+    return keys
 
-# Format: IP - PC01$@DOMAINE [date] "GET /wireguard-config HTTP/1.1" status ...
-KERBEROS_LOG_PATTERN = re.compile(
-    r'(\S+) - ([^\s$]+)\$@' + re.escape(AD_REALM) + r' \[([^\]]+)\] "GET /wireguard-config [^"]*" (\d+)'
-)
-
-def _parse_download_log(log_file):
-    """Analyser un seul fichier de log. Retourne (téléchargements, lecture complète).
-
-    Clé : (NOM DU POSTE, mois).
-    """
-    downloads = {}
+def load_hosts():
+    """Postes actifs dans l'AD, avec ou sans clé"""
     try:
-        opener = gzip.open if log_file.endswith('.gz') else open
-        with opener(log_file, 'rt', encoding='utf-8') as file_handle:
-            for line in file_handle:
-                match = KERBEROS_LOG_PATTERN.search(line)
-                if not match:
-                    continue
-                ip, machine, timestamp_str, status = match.groups()
-
-                # Ne garder que les téléchargements réussis (status 200)
-                if status != '200':
-                    continue
-                try:
-                    # Format: 26/Nov/2025:10:57:52 +0100
-                    timestamp = datetime.strptime(timestamp_str.split()[0], '%d/%b/%Y:%H:%M:%S')
-                except Exception:
-                    continue
-
-                # Le serveur ne sert que la configuration du mois en cours
-                key = (machine.upper(), timestamp.strftime('%Y-%m'))
-
-                info = downloads.get(key)
-                if info is None:
-                    downloads[key] = {'last_download': timestamp, 'count': 1, 'ip': ip}
-                else:
-                    info['count'] += 1
-                    if timestamp > info['last_download']:
-                        info['last_download'] = timestamp
-                        info['ip'] = ip
+        with open(AD_LIST, 'r', encoding='utf-8') as f:
+            return [line.strip() for line in f if line.strip()]
     except FileNotFoundError:
-        return downloads, False
-    except Exception as e:
-        print(f"Erreur lors de la lecture de {log_file}: {e}")
-        return downloads, False
-    return downloads, True
-
-def parse_nginx_downloads():
-    """Parser les logs nginx pour extraire les téléchargements de configurations"""
-    downloads = {}  # {(POSTE, mois): {'last_download': datetime, 'count': int, 'ip': str}}
-
-    try:
-        # Fichier principal puis fichiers rotationnés (.log.1, .log.2.gz, ...)
-        def rotation_number(path):
-            suffix = path.split('.log.', 1)[-1].replace('.gz', '')
-            return int(suffix) if suffix.isdigit() else 999
-
-        log_files = [NGINX_KERBEROS_LOG]
-        log_files.extend(sorted(glob.glob(f"{NGINX_KERBEROS_LOG}.*"), key=rotation_number))
-
-        with _download_log_lock:
-            seen_keys = set()
-            for log_file in log_files:
-                try:
-                    st = os.stat(log_file)
-                except FileNotFoundError:
-                    continue
-                key = (st.st_ino, st.st_size, st.st_mtime_ns)
-                if key in seen_keys:
-                    continue  # fichier renommé par logrotate pendant la lecture
-                seen_keys.add(key)
-
-                file_downloads = _download_log_cache.get(key)
-                if file_downloads is None:
-                    file_downloads, complete = _parse_download_log(log_file)
-                    if complete:
-                        _download_log_cache[key] = file_downloads
-
-                # Fusionner sans modifier les données en cache
-                for host_month, info in file_downloads.items():
-                    merged = downloads.get(host_month)
-                    if merged is None:
-                        downloads[host_month] = dict(info)
-                    else:
-                        merged['count'] += info['count']
-                        if info['last_download'] > merged['last_download']:
-                            merged['last_download'] = info['last_download']
-                            merged['ip'] = info['ip']
-
-            # Oublier les fichiers disparus ou modifiés
-            for key in list(_download_log_cache):
-                if key not in seen_keys:
-                    del _download_log_cache[key]
-
-    except Exception as e:
-        print(f"Erreur lors du parsing des logs nginx: {e}")
-
-    return downloads
-
-def load_client_months():
-    """Lister les (client, mois) ayant une configuration sur le serveur"""
-    pattern = os.path.join(CLIENTS_DIR, "*", "20[0-9][0-9]-[0-9][0-9]")
-    return {tuple(path.split(os.sep)[-2:]) for path in glob.glob(pattern)}
-
-def get_deployment_status():
-    """Obtenir le statut de déploiement pour chaque (client, mois)"""
-    downloads = parse_nginx_downloads()
-
-    deployment_status = {}
-
-    for client_name, month in load_client_months():
-        info = downloads.get((client_name.upper(), month))
-        deployment_status[(client_name, month)] = {
-            'deployed': info is not None,
-            'last_download': info['last_download'].isoformat() if info else None,
-            'download_count': info['count'] if info else 0,
-            'last_ip': info['ip'] if info else None
-        }
-
-    return deployment_status
+        return []
 
 def parse_wg_show():
     """Parser la sortie de 'wg show' pour récupérer les stats en temps réel"""
@@ -474,11 +371,10 @@ def get_peers():
     """API pour récupérer la liste des peers en temps réel"""
     peers = parse_wg_show()
 
-    # Récupérer le statut de déploiement
-    deployment_status = get_deployment_status()
+    host_keys = load_host_keys()
     fixed_names = load_fixed_peer_names()
 
-    # Enrichir avec des informations formatées et le statut de déploiement
+    # Enrichir avec des informations formatées et la date de dépôt de la clé
     for peer in peers:
         peer['transfer_rx_formatted'] = format_bytes(peer['transfer_rx'])
         peer['transfer_tx_formatted'] = format_bytes(peer['transfer_tx'])
@@ -487,24 +383,14 @@ def get_peers():
 
         peer['display_name'] = fixed_names.get(peer['client_ip'])
 
-        # Ajouter le statut de déploiement
-        client_name = peer['client_name']
-        client_month = peer['month']
-        deployment_key = (client_name, client_month)
-        if deployment_key in deployment_status:
-            peer['deployment'] = deployment_status[deployment_key]
-        else:
-            # Accès fixe, sans configuration distribuée
-            peer['deployment'] = {
-                'deployed': None,  # Statut inconnu
-                'last_download': None,
-                'download_count': 0,
-                'last_ip': None
-            }
+        # Accès fixe : aucune clé de poste
+        peer['key'] = host_keys.get(peer['public_key'])
 
     return jsonify({
         'success': True,
         'peers': peers,
+        'hosts': load_hosts(),
+        'month': datetime.now().strftime('%Y-%m'),
         'timestamp': datetime.now().isoformat()
     })
 

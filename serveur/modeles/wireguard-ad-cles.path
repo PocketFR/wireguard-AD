@@ -1,0 +1,8 @@
+[Unit]
+Description=Clés publiques WireGuard déposées par les postes
+
+[Path]
+DirectoryNotEmpty=/var/lib/wireguard-keys
+
+[Install]
+WantedBy=multi-user.target
