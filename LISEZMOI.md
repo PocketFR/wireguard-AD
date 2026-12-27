@@ -262,6 +262,7 @@ Sauvegarder `/etc/wireguard`, `/root/wireguard-ad` et le dossier du kit, **dans 
 | Clé déposée mais « Clé refusée » dans `gestion.log` | La raison suit : poste absent des OU choisies, format non valide, ou clé déjà utilisée. |
 | Dépôts sans effet avant 10 minutes | Service `wireguard-ad-cles.path` arrêté : `systemctl status wireguard-ad-cles.path`. |
 | VPN monté mais rien ne répond | Mode « route » : route absente du routeur interne. Sinon, réseau interne oublié dans les réponses, ou règles effacées par un autre outil : `./install.sh --verifier` le dit, `systemctl restart wireguard-ad-reseau` les remet. |
+| Téléphones logiciels : appel muet entre deux postes en VPN | Les clients du VPN ne se joignent pas entre eux. Régler le central téléphonique pour que la voix passe toujours par lui, sans liaison directe entre téléphones (« direct media »). Son réseau doit faire partie des réseaux internes déclarés. |
 | Le VPN ne se monte pas dehors | Redirection UDP du routeur, ou poste jamais démarré sur site depuis la GPO. |
 | Le VPN reste monté sur site | Adresse de sortie Internet de ce site absente des réponses. |
 | « Adresse publique introuvable » dans `agent.log` | Le réseau du poste bloque STUN (UDP 19302 et 3478 en sortie). Le poste prend quand même sa configuration s'il joint le serveur, mais ne monte ni ne retire le VPN. |
