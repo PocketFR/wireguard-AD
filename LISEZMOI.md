@@ -5,7 +5,7 @@ Ce kit installe sur Debian 13 un serveur VPN pour les PC Windows d'un domaine Ac
 - Chaque ordinateur actif du domaine, dans les OU choisies, obtient automatiquement son accès VPN.
 - Le poste récupère sa configuration tout seul, en s'authentifiant avec son compte d'ordinateur (Kerberos). Aucun mot de passe ni fichier à distribuer.
 - Le VPN se monte quand le poste est à l'extérieur et se retire quand il est sur site.
-- Les clés des postes changent tous les mois. Celle du mois précédent reste valable un mois de plus.
+- Les clés des postes changent tous les mois. Dès qu'un poste a reçu la nouvelle, toutes les précédentes sont supprimées du serveur.
 - Chaque poste crée lui-même sa clé privée et la garde. Le serveur ne connaît que la clé publique : une copie volée du serveur ne contient la clé privée d'aucun poste.
 - Un poste désactivé, supprimé ou sorti des OU choisies perd son accès en 10 minutes environ.
 - Une page web, réservée à un groupe AD, montre les postes connectés, le trafic et l'historique. Son onglet **Gestion** permet de créer et supprimer les accès du matériel hors domaine.
@@ -116,9 +116,14 @@ Tout est automatique. Au premier contrôle du mois, sur site ou par le VPN :
 2. le poste crée une clé privée et dépose la clé publique correspondante, avec son compte d'ordinateur ;
 3. le serveur l'enregistre, et renvoie en quelques secondes une configuration avec une nouvelle adresse et une nouvelle clé partagée. Elle ne contient pas la clé privée : le poste l'ajoute lui-même, puis chiffre le tout.
 
-La clé précédente reste valable pendant ce temps : un VPN en cours n'est pas coupé. Si le dépôt échoue, le poste garde son ancienne configuration et réessaie une heure après. `agent.log` l'indique par « Clé non renouvelée », avec la raison.
+La clé précédente reste valable pendant ce temps, car un poste éloigné reçoit sa nouvelle configuration à travers elle. Le serveur la supprime, avec toutes les autres clés de ce poste, à la synchronisation qui suit :
 
-Un poste qui ne donne plus signe de vie n'a donc plus de clé valable au bout de deux mois au plus. Il en dépose une nouvelle à son retour sur site. La page **Postes** montre, avec la tuile « Sans clé de … », ceux qui n'ont pas encore déposé celle du mois.
+- sur site, le téléchargement de la nouvelle configuration ;
+- à distance, la première connexion au VPN avec la nouvelle clé.
+
+Si le dépôt échoue, le poste garde son ancienne configuration et réessaie une heure après. `agent.log` l'indique par « Clé non renouvelée », avec la raison.
+
+Un poste qui ne dépose pas de nouvelle clé perd la dernière à la fin du mois suivant : une clé vit donc deux mois au maximum. Il en dépose une nouvelle à son retour sur site. La page **Postes** montre, avec la tuile « Sans clé de … », ceux qui n'ont pas encore déposé celle du mois.
 
 ### Mises à jour de WireGuard
 

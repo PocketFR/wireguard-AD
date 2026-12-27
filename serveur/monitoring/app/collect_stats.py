@@ -6,6 +6,7 @@ Lance périodiquement pour enregistrer les stats dans la base de données
 
 import glob
 import os
+import re
 import subprocess
 import sqlite3
 from datetime import datetime, timedelta
@@ -386,6 +387,12 @@ def track_connections(current_peers):
     except Exception as e:
         print(f"Erreur lors du tracking des connexions: {e}", file=sys.stderr)
 
+def has_newer_key(client_name, month):
+    """Le poste a-t-il en service une clé du même mois ou d'un mois plus récent ?"""
+    pattern = re.compile(re.escape(client_name) + r'-(20\d{2}-\d{2})\.conf')
+    matches = (pattern.fullmatch(name) for name in os.listdir(PEERS_DIR))
+    return any(match and match.group(1) >= month for match in matches)
+
 def close_removed_peers(current_peers):
     """
     Clore la connexion en cours des clés supprimées, puis oublier leur état.
@@ -437,8 +444,8 @@ def close_removed_peers(current_peers):
                 ''', (public_key,))
                 last = cursor.fetchone()
                 ended = timestamp
-                if last and os.path.exists(os.path.join(PEERS_DIR, f'{client_name}-{month}.conf')):
-                    # Le poste a déposé une autre clé pour le même mois : simple fin de connexion, à son dernier trafic
+                if last and has_newer_key(client_name, month):
+                    # Le poste a déposé une autre clé depuis : simple fin de connexion, à son dernier trafic
                     cursor.execute('SELECT MAX(timestamp) FROM client_traffic WHERE public_key = ?', (public_key,))
                     event, ended = 'DISCONNECT', cursor.fetchone()[0] or timestamp
                     reason = 'Clé remplacée'

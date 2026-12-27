@@ -171,8 +171,17 @@ def init_db():
 # Au-delà, les relevés sont regroupés (moyenne) : 6 minutes par point sur 7 jours
 MAX_CHART_POINTS = 2000
 
-def build_traffic_series(start_time, end_time, public_key=None):
-    """Trafic sur une période, au total ou pour un poste, prêt pour les graphiques"""
+def load_client_keys(client_name):
+    """Toutes les clés d'un client : en service, ou déjà retirées mais encore dans l'historique"""
+    keys = {peer['public_key'] for peer in parse_wg_show() if peer['client_name'] == client_name}
+    conn = sqlite3.connect(DB_PATH)
+    keys.update(row[0] for row in conn.execute(
+        'SELECT DISTINCT public_key FROM connection_logs WHERE client_name = ?', (client_name,)))
+    conn.close()
+    return sorted(keys)
+
+def build_traffic_series(start_time, end_time, public_keys=None):
+    """Trafic sur une période, au total ou pour les clés d'un poste, prêt pour les graphiques"""
     conn = sqlite3.connect(DB_PATH)
     period = (start_time, end_time)
     rows = conn.execute('''
@@ -182,13 +191,15 @@ def build_traffic_series(start_time, end_time, public_key=None):
         ORDER BY timestamp ASC
     ''', period).fetchall()
 
-    if public_key is not None:
+    if public_keys is not None:
         # Une minute absente de client_traffic est une minute sans trafic
-        traffic = {row[0]: (row[1], row[2]) for row in conn.execute('''
-            SELECT timestamp, rx, tx
+        marks = ', '.join('?' * len(public_keys))
+        traffic = {row[0]: (row[1], row[2]) for row in conn.execute(f'''
+            SELECT timestamp, SUM(rx), SUM(tx)
             FROM client_traffic
-            WHERE public_key = ? AND timestamp >= ? AND timestamp <= ?
-        ''', (public_key,) + period)}
+            WHERE public_key IN ({marks}) AND timestamp >= ? AND timestamp <= ?
+            GROUP BY timestamp
+        ''', (*public_keys, *period))}
         rows = [(ts, seconds) + traffic.get(ts, (0, 0)) + (None,) for ts, seconds, *_ in rows]
     conn.close()
 
@@ -207,7 +218,7 @@ def build_traffic_series(start_time, end_time, public_key=None):
             'tx_bytes': tx,
             'time_diff': seconds
         }
-        if public_key is None:
+        if public_keys is None:
             point['online_count'] = max(row[4] for row in group)
         data.append(point)
     return data
@@ -394,10 +405,10 @@ def get_peers():
         'timestamp': datetime.now().isoformat()
     })
 
-@app.route('/api/stats/<client_name>/<path:public_key>')
+@app.route('/api/stats/<client_name>')
 @auth.login_required
-def get_client_stats(client_name, public_key):
-    """API pour récupérer l'historique d'un client par public_key"""
+def get_client_stats(client_name):
+    """API pour récupérer le trafic d'un client, toutes clés confondues"""
     period = request.args.get('period', '24h')
     custom_start = request.args.get('start_time', None)
     custom_end = request.args.get('end_time', None)
@@ -429,12 +440,12 @@ def get_client_stats(client_name, public_key):
         else:
             start_time = datetime.now() - timedelta(hours=24)
 
-    data = build_traffic_series(start_time, end_time, public_key)
+    keys = load_client_keys(client_name)
+    data = build_traffic_series(start_time, end_time, keys) if keys else []
 
     return jsonify({
         'success': True,
         'client_name': client_name,
-        'public_key': public_key,
         'period': period,
         'data': data
     })

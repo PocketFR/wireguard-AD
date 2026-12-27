@@ -171,9 +171,9 @@ function loadSheetChart() {
   if (!host) return;
   return loadChart(chart, async () => {
     const range = toRange(period);
-    // Mêmes bornes pour toutes les clés du poste : les relevés s'additionnent point par point
-    const series = await Promise.all(host.keys.map(k => getJson(`/api/stats/${encodeURIComponent(host.name)}/${encodeURIComponent(k.public_key)}?${rangeQuery(range)}`)));
-    return { range, data: mergeSeries(series.map(s => s.data)) };
+    // Toutes les clés du poste, y compris celles déjà retirées
+    const { data } = await getJson(`/api/stats/${encodeURIComponent(host.name)}?${rangeQuery(range)}`);
+    return { range, data };
   }, () => period === sheetPeriod && chart === sheetChart);
 }
 function renderSheet() {
@@ -185,11 +185,11 @@ function renderSheet() {
   $('sheet-facts').replaceChildren(
     fact('Dernière activité', seenText(x)), fact('Adresse publique', x.endpoint || '—'),
     fact('Clé utilisée', x.fixed ? 'permanente' : x.key ? monthName(x.key) : '—'),
-    fact('Trafic depuis le démarrage du VPN', `${bytes(x.tx)} vers le poste, ${bytes(x.rx)} depuis le poste`));
+    fact('Trafic des clés en service', `${bytes(x.tx)} vers le poste, ${bytes(x.rx)} depuis le poste`));
   const recent = sessions.filter(s => s.client_name === x.label).slice(0, 8);
   $('sheet-sessions').replaceChildren(...(recent.length ? recent.map(s => h('tr', {}, ...sessionCells(s))) : [h('tr', {}, h('td', { class: 'empty', colspan: 4 }, 'Aucune connexion en 30 jours.'))]));
   $('sheet-keys').replaceChildren(...x.keys.map(k => h('tr', {},
-    h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente', k.key?.replaced && h('span', { class: 'tag', title: 'Remplacée en cours de mois. Retirée dès que le poste s’est connecté avec la nouvelle' }, 'remplacée')), h('td', { class: 'mono' }, k.client_ip),
+    h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente', k.key?.replaced && h('span', { class: 'tag', title: 'Remplacée en cours de mois. Retirée dès que le poste a reçu la nouvelle' }, 'remplacée')), h('td', { class: 'mono' }, k.client_ip),
     h('td', {}, k.key?.deposited_at ? h('span', { title: fullDate(parseDate(k.key.deposited_at)) }, relative(parseDate(k.key.deposited_at))) : '—'),
     h('td', { class: 'opt-s' }, k.last_seen ? relative(parseDate(k.last_seen)) : '—'), h('td', { class: 'num opt-s' }, bytes(k.transfer_rx + k.transfer_tx)))));
 }

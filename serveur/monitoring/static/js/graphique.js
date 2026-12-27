@@ -21,16 +21,6 @@ function timeTicks(from, to, width) {
 }
 const tickLabel = d => d.getHours() === 0 ? d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : `${d.getHours()} h`;
 
-// Additionner plusieurs séries relevées aux mêmes instants (clés d'un même poste)
-function mergeSeries(list) {
-  const byTime = new Map();
-  for (const point of list.flat()) {
-    const sum = byTime.get(point.timestamp);
-    if (!sum) byTime.set(point.timestamp, { ...point });
-    else for (const field of ['rx_bitrate', 'tx_bitrate', 'rx_bytes', 'tx_bytes']) sum[field] += point[field];
-  }
-  return [...byTime.values()].sort((a, b) => a.timestamp < b.timestamp ? -1 : 1);
-}
 // Résumer en au plus `count` tranches pour le tableau de valeurs
 function bucketize(points, count) {
   const size = Math.max(1, Math.ceil(points.length / count)), out = [];
