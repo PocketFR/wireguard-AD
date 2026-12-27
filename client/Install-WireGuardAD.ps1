@@ -435,6 +435,12 @@ while ($true) { Invoke-Verification 10000; Start-Sleep -Seconds 60 }
 '@
 
 # 3. Tâches planifiées : une boucle permanente, et une réaction immédiate aux changements de réseau
+# Attendre que l'agent ait fini avant de l'arrêter. Tué entre la réception et l'enregistrement d'une nouvelle clé, il la
+# perdrait, alors que le serveur a déjà supprimé l'ancienne : plus de VPN jusqu'au retour sur site. Quelques secondes en
+# général ; au bout de 3 minutes, l'agent est considéré comme bloqué. Verrou gardé jusqu'à ce que les tâches soient remplacées.
+$verrou = New-Object System.Threading.Mutex($false, 'Global\WireGuardAD')
+try { $obtenu = $verrou.WaitOne(180000) } catch [System.Threading.AbandonedMutexException] { $obtenu = $true }
+if (-not $obtenu) { Write-Warning "Agent occupé depuis plus de 3 minutes, arrêté quand même." }
 Stop-ScheduledTask -TaskName 'WireGuardAD-Boucle' -ErrorAction SilentlyContinue
 [System.IO.File]::WriteAllText($Agent, $contenu, (New-Object System.Text.UTF8Encoding $true))
 $commande = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Agent`""
@@ -475,6 +481,8 @@ $declencheurs
 </Task>
 "@
 Register-ScheduledTask -TaskName 'WireGuardAD-Reseau' -Xml $xml -Force | Out-Null
+if ($obtenu) { $verrou.ReleaseMutex() }
+$verrou.Dispose()
 
 # Option : redémarrage chaque nuit, pour appliquer les mises à jour et les nouvelles clés
 if ($RedemarrageNocturne) {
