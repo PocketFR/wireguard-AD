@@ -439,15 +439,16 @@ def close_removed_peers(current_peers):
                 continue
             if is_online:
                 cursor.execute('''
-                    SELECT client_name, client_ip FROM connection_logs
+                    SELECT client_name, client_ip, timestamp FROM connection_logs
                     WHERE public_key = ? ORDER BY id DESC LIMIT 1
                 ''', (public_key,))
                 last = cursor.fetchone()
                 ended = timestamp
                 if last and has_newer_key(client_name, month):
-                    # Le poste a déposé une autre clé depuis : simple fin de connexion, à son dernier trafic
+                    # Le poste a déposé une autre clé depuis : simple fin de connexion, à son dernier trafic.
+                    # Jamais avant son début : dans un même relevé, le trafic est daté juste avant la connexion
                     cursor.execute('SELECT MAX(timestamp) FROM client_traffic WHERE public_key = ?', (public_key,))
-                    event, ended = 'DISCONNECT', cursor.fetchone()[0] or timestamp
+                    event, ended = 'DISCONNECT', max(last[2], cursor.fetchone()[0] or str(timestamp))
                     reason = 'Clé remplacée'
                 elif month[:2] == '20' and month < previous_month:
                     event, reason = 'EXPIRED', 'Clé expirée'   # clé d'un mois passé, retirée par la rotation

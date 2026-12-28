@@ -540,7 +540,7 @@ def get_connection_logs():
         query += ' AND timestamp <= ?'
         params.append(local_end)
 
-    query += ' ORDER BY timestamp DESC LIMIT ?'
+    query += ' ORDER BY timestamp DESC, id DESC LIMIT ?'
     params.append(limit)
 
     cursor.execute(query, tuple(params))
