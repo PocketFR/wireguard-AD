@@ -187,7 +187,7 @@ function renderSheet() {
     fact('Clé utilisée', x.fixed ? 'permanente' : x.key ? monthName(x.key) : '—'),
     fact('Trafic des clés en service', `${bytes(x.tx)} vers le poste, ${bytes(x.rx)} depuis le poste`));
   const recent = sessions.filter(s => s.client_name === x.label).slice(0, 8);
-  $('sheet-sessions').replaceChildren(...(recent.length ? recent.map(s => h('tr', {}, ...sessionCells(s))) : [h('tr', {}, h('td', { class: 'empty', colspan: 4 }, 'Aucune connexion en 30 jours.'))]));
+  $('sheet-sessions').replaceChildren(...(recent.length ? recent.map(s => h('tr', {}, ...sessionCells(s))) : [h('tr', {}, h('td', { class: 'empty', colspan: 5 }, 'Aucune connexion en 30 jours.'))]));
   $('sheet-keys').replaceChildren(...x.keys.map(k => h('tr', {},
     h('td', {}, isMonth(k.month) ? `${monthName(k.month)} ${k.month.slice(0, 4)}` : 'permanente', k.key?.replaced && h('span', { class: 'tag', title: 'Remplacée en cours de mois. Retirée dès que le poste a reçu la nouvelle' }, 'remplacée')), h('td', { class: 'mono' }, k.client_ip),
     h('td', {}, k.key?.deposited_at ? h('span', { title: fullDate(parseDate(k.key.deposited_at)) }, relative(parseDate(k.key.deposited_at))) : '—'),
@@ -196,7 +196,7 @@ function renderSheet() {
 function sessionCells(s) {
   const quiet = quietSince(s, peers);
   return [h('td', { class: 'mono' }, s.start ? dateTime(s.start) : 'plus de 30 jours'), h('td', { class: 'mono' }, s.end ? h('span', {}, dateTime(s.end), cutMark(s)) : isOpen(s) ? openState(quiet) : 'inconnue'),
-    h('td', { class: 'mono' }, s.start && (s.end || isOpen(s)) ? sessionDuration(s, quiet) : '—'), h('td', { class: 'mono opt-s' }, s.endpoint || '—')];
+    h('td', { class: 'mono' }, s.start && (s.end || isOpen(s)) ? sessionDuration(s, quiet) : '—'), h('td', { class: 'mono opt-s' }, s.endpoint || '—'), h('td', { class: 'mono opt-s' }, s.ip || '—')];
 }
 sheet.addEventListener('close', () => { const name = opened; opened = null; sheetChart = null; saveView(); document.querySelector(`main [data-id="${CSS.escape('poste-' + name)}"]`)?.focus({ preventScroll: true }); });
 sheet.addEventListener('click', event => { if (event.target === sheet) sheet.close(); });
