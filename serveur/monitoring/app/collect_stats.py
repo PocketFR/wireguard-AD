@@ -439,11 +439,14 @@ def close_removed_peers(current_peers):
                 continue
             if is_online:
                 cursor.execute('''
-                    SELECT client_name, client_ip, timestamp FROM connection_logs
+                    SELECT client_name, client_ip, timestamp, month FROM connection_logs
                     WHERE public_key = ? ORDER BY id DESC LIMIT 1
                 ''', (public_key,))
                 last = cursor.fetchone()
                 ended = timestamp
+                if last:
+                    # Relevé fait pendant le retrait de la clé : l'état a pu perdre le nom et le mois, pas l'historique
+                    client_name, month = last[0], last[3]
                 if last and has_newer_key(client_name, month):
                     # Le poste a déposé une autre clé depuis : simple fin de connexion, à son dernier trafic.
                     # Jamais avant son début : dans un même relevé, le trafic est daté juste avant la connexion
